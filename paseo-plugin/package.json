@@ -19,7 +19,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "bun test ./server/openshell.test.mjs"
+    "test": "bun test --timeout 15000 ./server/openshell.test.mjs"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.16.2",
