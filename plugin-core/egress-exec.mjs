@@ -24,6 +24,53 @@ export function parseArgs(argv) {
   return { cwd, cmd }
 }
 
+const MAX_DIALOG_TEXT_LENGTH = 240
+
+export const L7_APPROVAL_APPLESCRIPT = [
+  'on run argv',
+  '  if (count of argv) < 2 then return "deny"',
+  '  set sandboxName to item 1 of argv',
+  '  set targetDisplay to item 2 of argv',
+  '  set optSession to "1. Allow temporarily (This session - tagged Temporary)"',
+  '  set optWorkspace to "2. Allow (Project: .agents/policies/l7-custom.json)"',
+  '  set optGlobal to "3. Allow globally (All projects)"',
+  '  set optDeny to "4. Keep blocked (Deny)"',
+  '  set opts to {optSession, optWorkspace, optGlobal, optDeny}',
+  '  set promptText to "OpenShell blocked outbound network egress in sandbox " & sandboxName & ":" & linefeed & linefeed & "  " & targetDisplay & linefeed & linefeed & "Select how to handle this L7 rule:"',
+  '  set choice to choose from list opts with title "OpenShell L7 Network Policy" with prompt promptText default items {optSession} OK button name "Apply Rule" cancel button name "Keep Blocked"',
+  '  if choice is false then return "deny"',
+  '  return item 1 of choice',
+  'end run',
+].join('\n')
+
+export function sanitizeDialogText(value, maxLength = MAX_DIALOG_TEXT_LENGTH) {
+  if (value === null || value === undefined) return ''
+  const limit = Number.isFinite(maxLength) && maxLength >= 0 ? Math.floor(maxLength) : MAX_DIALOG_TEXT_LENGTH
+  if (limit === 0) return ''
+
+  const cleaned = String(value)
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[^\x20-\x7e]/g, '')
+    .replace(/ {2,}/g, ' ')
+    .trim()
+
+  if (cleaned.length <= limit) return cleaned
+  if (limit <= 3) return cleaned.slice(0, limit)
+  return `${cleaned.slice(0, limit - 3)}...`
+}
+
+export function buildL7ApprovalOsascriptArgs(blocked, sandboxName) {
+  const safeSandbox = sanitizeDialogText(sandboxName ?? '', MAX_DIALOG_TEXT_LENGTH) || 'unknown'
+  const method = sanitizeDialogText(blocked?.method || 'GET', 16) || 'GET'
+  const host = sanitizeDialogText(blocked?.host || 'unknown', MAX_DIALOG_TEXT_LENGTH) || 'unknown'
+  const port = sanitizeDialogText(blocked?.port ?? 443, 16) || '443'
+  const rawPath = sanitizeDialogText(blocked?.path || '/', MAX_DIALOG_TEXT_LENGTH)
+  const pathPart = rawPath ? (rawPath.startsWith('/') ? rawPath : `/${rawPath}`) : '/'
+  const targetDisplay = sanitizeDialogText(`${method} https://${host}:${port}${pathPart}`, MAX_DIALOG_TEXT_LENGTH)
+
+  return ['-e', L7_APPROVAL_APPLESCRIPT, '--', safeSandbox, targetDisplay]
+}
+
 export function promptL7Approval(blocked, sandboxName) {
   const auto = process.env.ORCA_OPENSHELL_AUTO_APPROVE_SCOPE
   if (auto && ['session', 'workspace', 'global', 'deny'].includes(auto)) {
@@ -32,22 +79,9 @@ export function promptL7Approval(blocked, sandboxName) {
   if (process.platform !== 'darwin' || process.env.ORCA_OPENSHELL_DISABLE_POPUP === '1') {
     return 'non-gui-deny'
   }
-  const optSession = '1. Allow temporarily (This session - tagged Temporary)'
-  const optWorkspace = '2. Allow (Project: .agents/policies/l7-custom.json)'
-  const optGlobal = '3. Allow globally (All projects)'
-  const optDeny = '4. Keep blocked (Deny)'
-  const promptText =
-    `OpenShell blocked outbound network egress in sandbox ${sandboxName}:\\n\\n` +
-    `  ${blocked.method} https://${blocked.host}:${blocked.port}${blocked.path}\\n\\n` +
-    'Select how to handle this L7 rule:'
-  const script = [
-    `set opts to {${JSON.stringify(optSession)}, ${JSON.stringify(optWorkspace)}, ${JSON.stringify(optGlobal)}, ${JSON.stringify(optDeny)}}`,
-    `set choice to choose from list opts with title "OpenShell L7 Network Policy" with prompt "${promptText}" default items {${JSON.stringify(optSession)}} OK button name "Apply Rule" cancel button name "Keep Blocked"`,
-    'if choice is false then return "deny"',
-    'return item 1 of choice',
-  ].join('\n')
+  const args = buildL7ApprovalOsascriptArgs(blocked, sandboxName)
   try {
-    const out = execFileSync('osascript', ['-e', script], {
+    const out = execFileSync('osascript', args, {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 60000,
