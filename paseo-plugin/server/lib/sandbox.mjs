@@ -674,13 +674,21 @@ export function createSandbox(rawConfig = AGENT_CONFIG) {
           let changed = false
           const next = { ...current }
           for (const sbName of Object.keys(next)) {
+            if (sbName === 'schemaVersion') continue
+            const entry = next[sbName]
+            if (!entry || typeof entry !== 'object' || Array.isArray(entry) || !entry.sandboxName) continue
             if (!liveNames.has(sbName)) {
               delete next[sbName]
               result.prunedRegistryEntries.push(sbName)
               changed = true
             }
           }
-          if (changed) state.writeJsonAtomic(regPath, next)
+          if (changed) {
+            if (state.STATE_SCHEMA_VERSION !== undefined) {
+              next.schemaVersion = state.STATE_SCHEMA_VERSION
+            }
+            state.writeJsonAtomic(regPath, next)
+          }
         })
       }
 
@@ -697,7 +705,11 @@ export function createSandbox(rawConfig = AGENT_CONFIG) {
             return true
           })
           if (nextEntries.length !== entries.length) {
-            state.writeJsonAtomic(egressPath, { entries: nextEntries })
+            state.writeJsonAtomic(egressPath, {
+              ...(parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}),
+              ...(state.STATE_SCHEMA_VERSION !== undefined ? { schemaVersion: state.STATE_SCHEMA_VERSION } : {}),
+              entries: nextEntries,
+            })
           }
         })
       }

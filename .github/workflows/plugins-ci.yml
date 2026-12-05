@@ -33,13 +33,13 @@ jobs:
       - name: Install, test, and bundle TS bridge
         run: (cd ts && bun install --frozen-lockfile && bun test && bun run bundle)
 
-      - name: Check plugin-core drift guard
+      - name: Check plugin-core drift and manifest version sync
         run: |
-          if [ -f scripts/build-plugins.ts ]; then
-            bun ./scripts/build-plugins.ts --check
-          else
-            echo "scripts/build-plugins.ts not present; skipping drift guard."
-          fi
+          bun ./scripts/build-plugins.ts --check
+          bun ./scripts/bump-version.ts --check
+
+      - name: Run shared security, hardening & cross-plugin interop tests
+        run: node --test ./tests/*.test.mjs
 
   claude-plugin:
     name: Claude Code Plugin

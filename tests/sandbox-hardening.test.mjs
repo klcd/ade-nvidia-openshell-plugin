@@ -362,3 +362,58 @@ test('PreToolUse Host Mode passthrough in codex-plugin and agy-plugin performs z
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('cleanupStaleRuntimeState preserves schemaVersion and unknown keys when pruning registry & session egress', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sandbox-cleanup-schema-'))
+  const homeDir = path.join(root, 'home')
+  const cfgDir = path.join(homeDir, '.config', 'orca-openshell')
+  fs.mkdirSync(cfgDir, { recursive: true })
+
+  try {
+    const regPath = path.join(cfgDir, 'sandbox-registry.json')
+    const egressPath = path.join(cfgDir, 'session-egress.json')
+    fs.writeFileSync(
+      regPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        customFlag: 'keep',
+        'codex-live-1': { sandboxName: 'codex-live-1', workspacePath: '/tmp/a' },
+        'codex-dead-2': { sandboxName: 'codex-dead-2', workspacePath: '/tmp/b' },
+      }),
+      'utf8'
+    )
+    fs.writeFileSync(
+      egressPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        extraMeta: 'keep-too',
+        entries: [
+          { sandboxName: 'codex-live-1', host: 'api.github.com', port: 443 },
+          { sandboxName: 'codex-dead-2', host: 'stale.example.com', port: 443 },
+        ],
+      }),
+      'utf8'
+    )
+
+    const out = await cleanupStaleRuntimeState({
+      homeDir,
+      liveSandboxes: [{ name: 'codex-live-1', phase: 'Ready' }],
+    })
+    assert.deepEqual(out.prunedRegistryEntries, ['codex-dead-2'])
+    assert.equal(out.prunedSessionEgressCount, 1)
+
+    const nextReg = JSON.parse(fs.readFileSync(regPath, 'utf8'))
+    assert.equal(nextReg.schemaVersion, 1)
+    assert.equal(nextReg.customFlag, 'keep')
+    assert.ok(nextReg['codex-live-1'])
+    assert.equal(nextReg['codex-dead-2'], undefined)
+
+    const nextEgress = JSON.parse(fs.readFileSync(egressPath, 'utf8'))
+    assert.equal(nextEgress.schemaVersion, 1)
+    assert.equal(nextEgress.extraMeta, 'keep-too')
+    assert.equal(nextEgress.entries.length, 1)
+    assert.equal(nextEgress.entries[0].host, 'api.github.com')
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
