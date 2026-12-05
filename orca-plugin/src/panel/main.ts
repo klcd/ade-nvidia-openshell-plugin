@@ -2,6 +2,7 @@ import type {
   AddL7PolicyRequest,
   AddL7PolicyResult,
   CommandEvaluationResult,
+  CommandTestRunStatus,
   PolicyInspectionReport,
 } from '../types.ts'
 import { panelState, type PanelTab } from './state.ts'
@@ -223,6 +224,124 @@ async function applyL7PolicyRule(
   }
 }
 
+function renderEvalResultBox(
+  box: HTMLElement,
+  report: PolicyInspectionReport,
+  res: CommandEvaluationResult
+): void {
+  panelState.lastL7Suggestion = res.l7Suggestion || null
+  box.style.display = 'flex'
+  const dotClassForAction = (act: string) =>
+    act === 'allow' || act === 'pass' ? 'rw' : act === 'ask' || act === 'warn' ? 'l7' : 'deny'
+  const verdictDot = dotClassForAction(res.verdict)
+  const rulesHtml = (res.matchedRules || [])
+    .map(r => {
+      const rDot = dotClassForAction(r.action)
+      return `<div class="cmd-meta" style="align-items:center;"><span class="access-dot ${rDot}" title="Rule: ${escapeHtml(r.action)}"></span><span class="mono" style="color:var(--fg);font-weight:600;">${escapeHtml(r.cliCommand)}</span><span class="source-pill" title="Source: ${escapeHtml(r.sourceFile)}">&#8984; ${escapeHtml(r.groupName)}</span></div>`
+    })
+    .join('')
+  const checksHtml = (res.sandboxChecks || [])
+    .map(c => {
+      const cDot = dotClassForAction(c.status)
+      return `<div class="cmd-meta" style="align-items:center;"><span class="access-dot ${cDot}" title="${escapeHtml(c.layer)}: ${escapeHtml(c.status)}"></span><strong style="color:var(--fg);">${escapeHtml(c.layer)}:</strong><span>${escapeHtml(c.detail)}</span></div>`
+    })
+    .join('')
+  const l7ActionHtml = res.l7Suggestion
+    ? `<div style="margin-top:4px;padding-top:6px;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:6px;">
+        <div class="cmd-meta" style="align-items:center;">
+          <span class="access-dot l7" title="L7 HTTP Rule"></span>
+          <strong style="color:var(--fg);">L7 HTTP Rule:</strong>
+          <code class="mono">${escapeHtml(res.l7Suggestion.action.toUpperCase())} ${escapeHtml(res.l7Suggestion.method)} https://${escapeHtml(res.l7Suggestion.host)}:${escapeHtml(String(res.l7Suggestion.port))}${escapeHtml(res.l7Suggestion.path)}</code>
+          <span class="source-pill">&#8984; ${escapeHtml(res.l7Suggestion.binary)}</span>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="copy-btn quick-l7-btn" data-l7-scope="session" title="Allow for this session only and tag Temporary in Egress">Allow Temporarily</button>
+          <button class="copy-btn primary quick-l7-btn" data-l7-scope="workspace" title="Save to project rules (.agents/policies/l7-custom.json) &amp; apply live">Allow (Project)</button>
+          <button class="copy-btn quick-l7-btn" data-l7-scope="global" title="Save to ~/.agents/orca-openshell-policies/${escapeHtml(report.currentAgent)}.json &amp; apply live">Allow Global</button>
+        </div>
+        <div id="quickL7Status" style="display:none;" class="eval-result"></div>
+      </div>`
+    : ''
+
+  let execHtml = ''
+  if (res.execution) {
+    if (!res.execution.executed) {
+      execHtml = `<div style="margin-top:4px;padding-top:6px;border-top:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+        <span class="sub">${escapeHtml(res.execution.skippedReason || 'Execution skipped.')}</span>
+        <button class="copy-btn force-run-cmd-btn" data-cmd="${escapeHtml(res.command)}">Run Anyway</button>
+      </div>`
+    } else {
+      const outParts = [res.execution.stdout.trimEnd(), res.execution.stderr.trimEnd()].filter(
+        Boolean
+      )
+      const combinedOutput = outParts.join('\n')
+      const exitBadgeClass = res.execution.exitCode === 0 ? 'allow' : 'deny'
+      const targetText =
+        res.execution.target === 'sandbox'
+          ? `Sandbox${res.execution.sandboxName ? `: ${res.execution.sandboxName}` : ''}`
+          : `Host: ${report.selectedWorkspace.name}`
+      const copyBtnHtml = combinedOutput
+        ? `<button class="copy-btn" data-copy="${escapeHtml(combinedOutput)}">Copy Output</button>`
+        : ''
+      execHtml = `<div style="margin-top:4px;padding-top:6px;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:6px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <strong style="font-size:11px;color:var(--fg);">Output</strong>
+            <span class="badge neutral" title="Working directory: ${escapeHtml(res.execution.cwd)}">${escapeHtml(targetText)}</span>
+            <span class="badge ${exitBadgeClass}">Exit ${escapeHtml(String(res.execution.exitCode ?? 0))}</span>
+            <span class="sub">${escapeHtml(String(res.execution.durationMs))}ms</span>
+          </div>
+          ${copyBtnHtml}
+        </div>
+        <pre class="mono cmd-output-pre">${escapeHtml(combinedOutput || '(no output)')}</pre>
+      </div>`
+    }
+  }
+
+  box.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+      <div style="display:flex;align-items:center;gap:7px;min-width:0;">
+        <span class="access-dot ${verdictDot}" title="Verdict: ${escapeHtml(res.verdict)}"></span>
+        <span class="mono" style="font-weight:600;color:var(--fg);">${escapeHtml(res.command)}</span>
+      </div>
+      <span class="source-pill">${escapeHtml(res.verdict.toUpperCase())}</span>
+    </div>
+    <div class="sub">${escapeHtml(res.summary)}</div>
+    ${rulesHtml}
+    ${checksHtml}
+    ${l7ActionHtml}
+    ${execHtml}
+  `
+}
+
+function renderRunningCommandBox(
+  box: HTMLElement,
+  targetLabel: string,
+  command: string,
+  elapsedMs: number,
+  stdout: string,
+  stderr: string,
+  runId: string | null
+): void {
+  const secs = Math.max(0, Math.floor(elapsedMs / 1000))
+  const combined = [stdout.trimEnd(), stderr.trimEnd()].filter(Boolean).join('\n')
+  const cancelBtnHtml = runId
+    ? `<button id="cancelCmdRunBtn" class="copy-btn cancel-cmd-run-btn" data-run-id="${escapeHtml(runId)}" title="Stop running command">Cancel</button>`
+    : ''
+  const previewHtml = combined ? `<pre class="mono cmd-output-pre">${escapeHtml(combined)}</pre>` : ''
+  box.style.display = 'flex'
+  box.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+      <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+        <span class="badge neutral pulse"><span class="spinner-inline"></span> Running (${secs}s)...</span>
+        <span class="sub">Executing <code class="mono">${escapeHtml(command)}</code> in ${escapeHtml(targetLabel)}...</span>
+      </div>
+      ${cancelBtnHtml}
+    </div>
+    ${previewHtml}
+  `
+}
+
 async function runCommandCheck(
   command: string,
   execute = false,
@@ -234,15 +353,22 @@ async function runCommandCheck(
   const box = document.getElementById('evalOutput')
   if (!box) return
 
+  const pollSeq = ++panelState.activeCommandPollSeq
+  if (panelState.activeCommandRunId) {
+    const prevRunId = panelState.activeCommandRunId
+    panelState.activeCommandRunId = null
+    void window.orca.plugin.request('cancelCommandTest', { runId: prevRunId }).catch(() => {})
+  }
+
   const testBtn = document.getElementById('testBtn') as HTMLButtonElement | null
   const runCmdBtn = document.getElementById('runCmdBtn') as HTMLButtonElement | null
+  const targetLabel =
+    report.sandboxEnabled !== false
+      ? `OpenShell Sandbox (${report.activeSandboxes?.[0]?.name || report.selectedWorkspace.name})`
+      : `Host (${report.selectedWorkspace.name})`
+
   if (execute) {
-    box.style.display = 'flex'
-    const targetLabel =
-      report.sandboxEnabled !== false
-        ? `OpenShell Sandbox (${report.activeSandboxes?.[0]?.name || report.selectedWorkspace.name})`
-        : `Host (${report.selectedWorkspace.name})`
-    box.innerHTML = `<div style="display:flex;align-items:center;gap:8px;"><span class="badge neutral pulse"><span class="spinner-inline"></span> Running...</span><span class="sub">Executing <code class="mono">${escapeHtml(trimmed)}</code> in ${escapeHtml(targetLabel)}...</span></div>`
+    renderRunningCommandBox(box, targetLabel, trimmed, 0, '', '', null)
     if (testBtn) testBtn.disabled = true
     if (runCmdBtn) {
       runCmdBtn.disabled = true
@@ -251,104 +377,88 @@ async function runCommandCheck(
   }
 
   try {
-    const res = (await window.orca.plugin.request('evaluateCommand', {
+    if (!execute) {
+      const res = (await window.orca.plugin.request('evaluateCommand', {
+        command: trimmed,
+        workspacePath: report.selectedWorkspace.path,
+        agent: report.currentAgent,
+        execute: false,
+        forceExecute,
+      })) as CommandEvaluationResult
+      if (pollSeq !== panelState.activeCommandPollSeq) return
+      renderEvalResultBox(box, report, res)
+      return
+    }
+
+    const startRes = (await window.orca.plugin.request('startCommandTest', {
       command: trimmed,
       workspacePath: report.selectedWorkspace.path,
       agent: report.currentAgent,
-      execute,
       forceExecute,
-    })) as CommandEvaluationResult
-    panelState.lastL7Suggestion = res.l7Suggestion || null
-    box.style.display = 'flex'
-    const dotClassForAction = (act: string) =>
-      act === 'allow' || act === 'pass' ? 'rw' : act === 'ask' || act === 'warn' ? 'l7' : 'deny'
-    const verdictDot = dotClassForAction(res.verdict)
-    const rulesHtml = (res.matchedRules || [])
-      .map(r => {
-        const rDot = dotClassForAction(r.action)
-        return `<div class="cmd-meta" style="align-items:center;"><span class="access-dot ${rDot}" title="Rule: ${escapeHtml(r.action)}"></span><span class="mono" style="color:var(--fg);font-weight:600;">${escapeHtml(r.cliCommand)}</span><span class="source-pill" title="Source: ${escapeHtml(r.sourceFile)}">&#8984; ${escapeHtml(r.groupName)}</span></div>`
-      })
-      .join('')
-    const checksHtml = (res.sandboxChecks || [])
-      .map(c => {
-        const cDot = dotClassForAction(c.status)
-        return `<div class="cmd-meta" style="align-items:center;"><span class="access-dot ${cDot}" title="${escapeHtml(c.layer)}: ${escapeHtml(c.status)}"></span><strong style="color:var(--fg);">${escapeHtml(c.layer)}:</strong><span>${escapeHtml(c.detail)}</span></div>`
-      })
-      .join('')
-    const l7ActionHtml = res.l7Suggestion
-      ? `<div style="margin-top:4px;padding-top:6px;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:6px;">
-          <div class="cmd-meta" style="align-items:center;">
-            <span class="access-dot l7" title="L7 HTTP Rule"></span>
-            <strong style="color:var(--fg);">L7 HTTP Rule:</strong>
-            <code class="mono">${escapeHtml(res.l7Suggestion.action.toUpperCase())} ${escapeHtml(res.l7Suggestion.method)} https://${escapeHtml(res.l7Suggestion.host)}:${res.l7Suggestion.port}${escapeHtml(res.l7Suggestion.path)}</code>
-            <span class="source-pill">&#8984; ${escapeHtml(res.l7Suggestion.binary)}</span>
-          </div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap;">
-            <button class="copy-btn quick-l7-btn" data-l7-scope="session" title="Allow for this session only and tag Temporary in Egress">Allow Temporarily</button>
-            <button class="copy-btn primary quick-l7-btn" data-l7-scope="workspace" title="Save to project rules (.agents/policies/l7-custom.json) &amp; apply live">Allow (Project)</button>
-            <button class="copy-btn quick-l7-btn" data-l7-scope="global" title="Save to ~/.agents/orca-openshell-policies/${escapeHtml(report.currentAgent)}.json &amp; apply live">Allow Global</button>
-          </div>
-          <div id="quickL7Status" style="display:none;" class="eval-result"></div>
-        </div>`
-      : ''
+      timeoutMs: 300000,
+    })) as unknown as CommandTestRunStatus
+    if (pollSeq !== panelState.activeCommandPollSeq) return
 
-    let execHtml = ''
-    if (res.execution) {
-      if (!res.execution.executed) {
-        execHtml = `<div style="margin-top:4px;padding-top:6px;border-top:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-          <span class="sub">${escapeHtml(res.execution.skippedReason || 'Execution skipped.')}</span>
-          <button class="copy-btn force-run-cmd-btn" data-cmd="${escapeHtml(res.command)}">Run Anyway</button>
-        </div>`
-      } else {
-        const outParts = [res.execution.stdout.trimEnd(), res.execution.stderr.trimEnd()].filter(
-          Boolean
+    if (startRes.status !== 'running' || !startRes.runId) {
+      renderEvalResultBox(box, report, startRes.evalResult)
+      return
+    }
+
+    panelState.activeCommandRunId = startRes.runId
+    let latest = startRes
+    renderRunningCommandBox(
+      box,
+      targetLabel,
+      trimmed,
+      latest.elapsedMs,
+      latest.stdout,
+      latest.stderr,
+      latest.runId
+    )
+
+    while (latest.status === 'running' && pollSeq === panelState.activeCommandPollSeq) {
+      await new Promise(r => setTimeout(r, 350))
+      if (pollSeq !== panelState.activeCommandPollSeq) return
+      const polled = (await window.orca.plugin.request('getCommandTestStatus', {
+        runId: startRes.runId,
+      })) as unknown as CommandTestRunStatus & { error?: string }
+      if (!polled || (!polled.evalResult && polled.error)) {
+        throw new Error(polled?.error || 'Command run status unavailable.')
+      }
+      latest = polled
+      if (latest.status === 'running') {
+        renderRunningCommandBox(
+          box,
+          targetLabel,
+          trimmed,
+          latest.elapsedMs,
+          latest.stdout,
+          latest.stderr,
+          latest.runId
         )
-        const combinedOutput = outParts.join('\n')
-        const exitBadgeClass = res.execution.exitCode === 0 ? 'allow' : 'deny'
-        const targetText =
-          res.execution.target === 'sandbox'
-            ? `Sandbox${res.execution.sandboxName ? `: ${res.execution.sandboxName}` : ''}`
-            : `Host: ${report.selectedWorkspace.name}`
-        const copyBtnHtml = combinedOutput
-          ? `<button class="copy-btn" data-copy="${escapeHtml(combinedOutput)}">Copy Output</button>`
-          : ''
-        execHtml = `<div style="margin-top:4px;padding-top:6px;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:6px;">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
-            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-              <strong style="font-size:11px;color:var(--fg);">Output</strong>
-              <span class="badge neutral" title="Working directory: ${escapeHtml(res.execution.cwd)}">${escapeHtml(targetText)}</span>
-              <span class="badge ${exitBadgeClass}">Exit ${escapeHtml(String(res.execution.exitCode ?? 0))}</span>
-              <span class="sub">${escapeHtml(String(res.execution.durationMs))}ms</span>
-            </div>
-            ${copyBtnHtml}
-          </div>
-          <pre class="mono cmd-output-pre">${escapeHtml(combinedOutput || '(no output)')}</pre>
-        </div>`
       }
     }
 
-    box.innerHTML = `
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-        <div style="display:flex;align-items:center;gap:7px;min-width:0;">
-          <span class="access-dot ${verdictDot}" title="Verdict: ${escapeHtml(res.verdict)}"></span>
-          <span class="mono" style="font-weight:600;color:var(--fg);">${escapeHtml(res.command)}</span>
-        </div>
-        <span class="source-pill">${escapeHtml(res.verdict.toUpperCase())}</span>
-      </div>
-      <div class="sub">${escapeHtml(res.summary)}</div>
-      ${rulesHtml}
-      ${checksHtml}
-      ${l7ActionHtml}
-      ${execHtml}
-    `
+    if (pollSeq !== panelState.activeCommandPollSeq) return
+    if (panelState.activeCommandRunId === startRes.runId) {
+      panelState.activeCommandRunId = null
+    }
+    renderEvalResultBox(box, report, latest.evalResult)
+    if (latest.evalResult?.execution?.sandboxName) {
+      void loadReport()
+    }
   } catch (err: any) {
+    if (pollSeq !== panelState.activeCommandPollSeq) return
     box.style.display = 'flex'
     box.innerHTML = `<div style="display:flex;align-items:center;gap:6px;"><span class="access-dot deny"></span><div>${escapeHtml(err?.message || err)}</div></div>`
   } finally {
-    if (testBtn) testBtn.disabled = false
-    if (runCmdBtn) {
-      runCmdBtn.disabled = false
-      runCmdBtn.textContent = 'Run'
+    if (pollSeq === panelState.activeCommandPollSeq) {
+      panelState.activeCommandRunId = null
+      if (testBtn) testBtn.disabled = false
+      if (runCmdBtn) {
+        runCmdBtn.disabled = false
+        runCmdBtn.textContent = 'Run'
+      }
     }
   }
 }
@@ -787,6 +897,14 @@ function bootstrapPanel(): void {
     } else if (target.classList.contains('force-run-cmd-btn')) {
       const cmd = target.dataset.cmd || getInputValue('cmdInput')
       if (cmd) void runCommandCheck(cmd, true, true)
+    } else if (target.classList.contains('cancel-cmd-run-btn')) {
+      const btn = target as HTMLButtonElement
+      const runId = btn.dataset.runId || panelState.activeCommandRunId
+      if (runId) {
+        btn.disabled = true
+        btn.textContent = 'Cancelling...'
+        void window.orca.plugin.request('cancelCommandTest', { runId }).catch(() => {})
+      }
     } else if (target.classList.contains('sample-cmd')) {
       const cmd = target.dataset.cmd || ''
       const cmdInput = document.getElementById('cmdInput') as HTMLInputElement | null

@@ -8,10 +8,12 @@ import {
   type CommandExecutionOutput,
   type L7PolicySuggestion,
   type PolicyInspectionReport,
+  type SandboxContainerRuntimeInfo,
   type SandboxDoctorCheck,
   type SandboxDoctorReport,
   type SandboxImageItem,
   type SandboxImagesReport,
+  type SandboxLocationInfo,
 } from '../types.ts'
 import { pruneSandboxRegistryEntry } from '../state/sandbox-mode.ts'
 import { readSandboxRegistryMap } from '../state/sandbox-registry.ts'
@@ -333,6 +335,287 @@ export function listActiveSandboxes(): ActiveSandboxInfo[] {
   return cachedSandboxes
 }
 
+let cachedDockerContainers = new Map<string, SandboxContainerRuntimeInfo>()
+let lastDockerContainersRefreshAt = 0
+let dockerContainersRefreshInFlight: Promise<void> | null = null
+
+/** Parse `docker ps` TSV output (`ID\tNames\tImage\tStatus`) into a map keyed by OpenShell sandbox name. */
+export function parseDockerContainersOutput(stdout: string): Map<string, SandboxContainerRuntimeInfo> {
+  const map = new Map<string, SandboxContainerRuntimeInfo>()
+  for (const line of stdout.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    const [id = '', rawName = '', image = '', status = ''] = trimmed.split('\t')
+    const name = rawName.trim()
+    if (!name || name.endsWith('-supervisor')) continue
+    const match = /^openshell-[^/]+--(.+?)-(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{8})$/i.exec(
+      name
+    )
+    if (!match?.[1]) continue
+    map.set(match[1], {
+      id: id.trim(),
+      name,
+      image: image.trim(),
+      status: status.trim(),
+    })
+  }
+  return map
+}
+
+/** Refresh the cached map of OpenShell Docker containers (`docker ps -a --filter name=openshell-`). */
+export async function refreshDockerContainersCache(
+  force = false,
+  homeDir = os.homedir()
+): Promise<void> {
+  const now = Date.now()
+  if (dockerContainersRefreshInFlight) return dockerContainersRefreshInFlight
+  if (!force && now - lastDockerContainersRefreshAt < 3000) return
+
+  const dockerBin = resolveDockerBinary(homeDir)
+  const env = getAugmentedEnv(homeDir)
+  dockerContainersRefreshInFlight = new Promise<void>(resolve => {
+    execFile(
+      dockerBin,
+      ['ps', '-a', '--filter', 'name=openshell-', '--format', '{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}'],
+      { timeout: 3000, env },
+      (err, stdout) => {
+        if (!err && typeof stdout === 'string') {
+          cachedDockerContainers = parseDockerContainersOutput(stdout)
+          lastDockerContainersRefreshAt = Date.now()
+        }
+        dockerContainersRefreshInFlight = null
+        resolve()
+      }
+    )
+  })
+  return dockerContainersRefreshInFlight
+}
+
+function isLocalhostEndpoint(endpoint: string | null): boolean {
+  if (!endpoint) return true
+  try {
+    const parsed = new URL(endpoint)
+    return ['localhost', '127.0.0.1', '::1', '[::1]'].includes(parsed.hostname.toLowerCase())
+  } catch {
+    return /localhost|127\.0\.0\.1|\[::1\]/i.test(endpoint)
+  }
+}
+
+/** Read the active OpenShell gateway name, endpoint, and locality from XDG config files. */
+export function readOpenShellGatewayMetadata(homeDir = os.homedir()): {
+  gatewayName: string
+  gatewayEndpoint: string | null
+  isRemote: boolean
+} {
+  const openshellConfigDir = path.join(homeDir, '.config', 'openshell')
+  let gatewayName = 'openshell'
+  try {
+    const activePath = path.join(openshellConfigDir, 'active_gateway')
+    if (fs.existsSync(activePath)) {
+      const active = fs.readFileSync(activePath, 'utf8').trim()
+      if (active) gatewayName = active
+    }
+  } catch {}
+
+  let gatewayEndpoint: string | null = null
+  let isRemote = false
+  try {
+    const metaPath = path.join(openshellConfigDir, 'gateways', gatewayName, 'metadata.json')
+    if (fs.existsSync(metaPath)) {
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as {
+        name?: string
+        gateway_endpoint?: string
+        is_remote?: boolean
+      }
+      if (typeof meta.name === 'string' && meta.name.trim()) {
+        gatewayName = meta.name.trim()
+      }
+      if (typeof meta.gateway_endpoint === 'string' && meta.gateway_endpoint.trim()) {
+        gatewayEndpoint = meta.gateway_endpoint.trim()
+      }
+      isRemote =
+        typeof meta.is_remote === 'boolean' ? meta.is_remote : !isLocalhostEndpoint(gatewayEndpoint)
+    }
+  } catch {}
+
+  return { gatewayName, gatewayEndpoint, isRemote }
+}
+
+/** Read the active Docker context name and endpoint without touching credential fields. */
+export function readDockerContextInfo(homeDir = os.homedir()): {
+  dockerContext: string | null
+  dockerEndpoint: string | null
+} {
+  let dockerContext: string | null = null
+  let dockerEndpoint: string | null = null
+  try {
+    const cfgPath = path.join(homeDir, '.docker', 'config.json')
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { currentContext?: unknown }
+      if (typeof parsed.currentContext === 'string' && parsed.currentContext.trim()) {
+        dockerContext = parsed.currentContext.trim()
+      }
+    }
+  } catch {}
+
+  if (dockerContext && dockerContext !== 'default') {
+    try {
+      const metaRoot = path.join(homeDir, '.docker', 'contexts', 'meta')
+      if (fs.existsSync(metaRoot)) {
+        for (const dir of fs.readdirSync(metaRoot)) {
+          const metaFile = path.join(metaRoot, dir, 'meta.json')
+          if (!fs.existsSync(metaFile)) continue
+          const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8')) as {
+            Name?: string
+            Endpoints?: { docker?: { Host?: string } }
+          }
+          if (meta.Name === dockerContext) {
+            const host = meta.Endpoints?.docker?.Host
+            if (typeof host === 'string' && host.trim()) {
+              dockerEndpoint = host.trim()
+            }
+            break
+          }
+        }
+      }
+    } catch {}
+  }
+
+  return { dockerContext, dockerEndpoint }
+}
+
+/** Resolve where the active (or target) OpenShell sandbox container lives. */
+export function resolveSandboxLocation(params: {
+  sandboxName?: string | null
+  projectName: string
+  homeDir?: string
+}): SandboxLocationInfo {
+  const homeDir = params.homeDir || os.homedir()
+  const gw = readOpenShellGatewayMetadata(homeDir)
+  const { dockerContext, dockerEndpoint } = gw.isRemote
+    ? { dockerContext: null, dockerEndpoint: null }
+    : readDockerContextInfo(homeDir)
+
+  let runtimeLabel: string
+  if (gw.isRemote) {
+    runtimeLabel = 'Remote OpenShell Gateway'
+  } else if (dockerContext === 'colima' || dockerEndpoint?.includes('.colima')) {
+    runtimeLabel = 'Colima Docker'
+  } else if (dockerContext) {
+    runtimeLabel = `Docker (${dockerContext})`
+  } else {
+    runtimeLabel = 'Local Docker'
+  }
+
+  const container =
+    !gw.isRemote && params.sandboxName ? cachedDockerContainers.get(params.sandboxName) || null : null
+
+  return {
+    gatewayName: gw.gatewayName,
+    gatewayEndpoint: gw.gatewayEndpoint,
+    isRemote: gw.isRemote,
+    runtimeLabel,
+    dockerContext,
+    dockerEndpoint,
+    containerWorkdir: `/sandbox/${params.projectName}`,
+    container,
+  }
+}
+
+const gitAuthorCache = new Map<string, { value: string | null; checkedAt: number }>()
+
+function parseIniUserSection(filePath: string): { name: string | null; email: string | null } {
+  if (!fs.existsSync(filePath)) return { name: null, email: null }
+  let inUser = false
+  let name: string | null = null
+  let email: string | null = null
+  try {
+    for (const rawLine of fs.readFileSync(filePath, 'utf8').split(/\r?\n/)) {
+      const line = rawLine.trim()
+      if (!line || line.startsWith('#') || line.startsWith(';')) continue
+      if (line.startsWith('[')) {
+        inUser = /^\[user\]$/i.test(line)
+        continue
+      }
+      if (!inUser) continue
+      const eq = line.indexOf('=')
+      if (eq === -1) continue
+      const key = line.slice(0, eq).trim().toLowerCase()
+      const val = line.slice(eq + 1).trim().replace(/^"(.*)"$/, '$1')
+      if (key === 'name' && val) name = val
+      else if (key === 'email' && val) email = val
+    }
+  } catch {}
+  return { name, email }
+}
+
+function formatGitAuthor(name: string | null, email: string | null): string | null {
+  if (name && email) return `${name} <${email}>`
+  return name || email || null
+}
+
+/** Asynchronously refresh cached git author identity (`user.name` / `user.email`) for a workspace. */
+export async function refreshGitAuthorCache(
+  workspacePath: string,
+  homeDir = os.homedir()
+): Promise<void> {
+  if (!workspacePath) return
+  const cacheKey = `${homeDir}::${workspacePath}`
+  const existing = gitAuthorCache.get(cacheKey)
+  if (existing && Date.now() - existing.checkedAt < 15000) return
+
+  const env: NodeJS.ProcessEnv = {
+    ...getAugmentedEnv(homeDir),
+    HOME: homeDir,
+    XDG_CONFIG_HOME: path.join(homeDir, '.config'),
+  }
+  const readKey = (key: string) =>
+    new Promise<string | null>(resolve => {
+      execFile(
+        'git',
+        ['-C', workspacePath, 'config', '--get', key],
+        { timeout: 1500, env },
+        (err, stdout) => {
+          resolve(!err && typeof stdout === 'string' && stdout.trim() ? stdout.trim() : null)
+        }
+      )
+    })
+
+  const [name, email] = await Promise.all([readKey('user.name'), readKey('user.email')])
+  gitAuthorCache.set(cacheKey, {
+    value: formatGitAuthor(name, email) ?? resolveGitAuthorFromFiles(workspacePath, homeDir),
+    checkedAt: Date.now(),
+  })
+}
+
+function resolveGitAuthorFromFiles(workspacePath: string, homeDir: string): string | null {
+  const candidates = [
+    path.join(workspacePath, '.git', 'config'),
+    path.join(homeDir, '.gitconfig'),
+    path.join(homeDir, '.config', 'git', 'config'),
+  ]
+  let name: string | null = null
+  let email: string | null = null
+  for (const cfg of candidates) {
+    const parsed = parseIniUserSection(cfg)
+    if (!name && parsed.name) name = parsed.name
+    if (!email && parsed.email) email = parsed.email
+  }
+  return formatGitAuthor(name, email)
+}
+
+/** Return the staged git author identity (`Name <email>`) that the sandbox receives in `/sandbox/.gitconfig`. */
+export function resolveGitAuthorIdentity(
+  workspacePath: string,
+  homeDir = os.homedir()
+): string | null {
+  const cached = gitAuthorCache.get(`${homeDir}::${workspacePath}`)
+  if (cached && Date.now() - cached.checkedAt < 15000) {
+    return cached.value
+  }
+  return resolveGitAuthorFromFiles(workspacePath, homeDir)
+}
+
 export async function pauseActiveSandbox(sandboxName: string): Promise<{ ok: boolean; message: string }> {
   const cleanName = String(sandboxName || '').trim()
   if (!/^[a-z0-9][a-z0-9-]{0,30}$/.test(cleanName)) {
@@ -651,18 +934,38 @@ function resolveRealHostShell(homeDir = os.homedir()): string {
 function runSpawnCaptured(
   cmd: string,
   args: string[],
-  options: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs: number }
+  options: {
+    cwd: string
+    env: NodeJS.ProcessEnv
+    timeoutMs: number
+    signal?: AbortSignal
+    onOutput?: (chunk: { stream: 'stdout' | 'stderr'; text: string }) => void
+  }
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   return new Promise(resolve => {
     const stdoutChunks: Buffer[] = []
     const stderrChunks: Buffer[] = []
     let settled = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+    let onAbort: (() => void) | null = null
+
     const finish = (exitCode: number, extraStderr = '') => {
       if (settled) return
       settled = true
+      if (timer) clearTimeout(timer)
+      if (options.signal && onAbort) {
+        try {
+          options.signal.removeEventListener('abort', onAbort)
+        } catch {}
+      }
       const stdout = Buffer.concat(stdoutChunks).toString('utf8')
       const stderr = Buffer.concat(stderrChunks).toString('utf8') + extraStderr
       resolve({ exitCode, stdout, stderr })
+    }
+
+    if (options.signal?.aborted) {
+      finish(130, '\nCommand cancelled.')
+      return
     }
 
     const child = spawn(cmd, args, {
@@ -670,21 +973,38 @@ function runSpawnCaptured(
       env: options.env,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
-    const timer = setTimeout(() => {
+
+    timer = setTimeout(() => {
       try {
         child.kill('SIGTERM')
       } catch {}
       finish(124, `\nCommand timed out after ${Math.round(options.timeoutMs / 1000)}s.`)
     }, options.timeoutMs)
 
-    child.stdout.on('data', (chunk: Buffer) => stdoutChunks.push(Buffer.from(chunk)))
-    child.stderr.on('data', (chunk: Buffer) => stderrChunks.push(Buffer.from(chunk)))
+    if (options.signal) {
+      onAbort = () => {
+        try {
+          child.kill('SIGTERM')
+        } catch {}
+        finish(130, '\nCommand cancelled.')
+      }
+      options.signal.addEventListener('abort', onAbort, { once: true })
+    }
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      const buf = Buffer.from(chunk)
+      stdoutChunks.push(buf)
+      options.onOutput?.({ stream: 'stdout', text: buf.toString('utf8') })
+    })
+    child.stderr.on('data', (chunk: Buffer) => {
+      const buf = Buffer.from(chunk)
+      stderrChunks.push(buf)
+      options.onOutput?.({ stream: 'stderr', text: buf.toString('utf8') })
+    })
     child.on('close', (code, signal) => {
-      clearTimeout(timer)
       finish(code ?? (signal ? 128 + (os.constants.signals[signal] ?? 1) : 0))
     })
     child.on('error', err => {
-      clearTimeout(timer)
       finish(1, String(err?.message || err))
     })
   })
@@ -737,11 +1057,16 @@ export function detectRuntimeL7Block(
 export async function executeTestCliCommand(
   command: string,
   report: PolicyInspectionReport,
-  options?: { timeoutMs?: number; homeDir?: string }
+  options?: {
+    timeoutMs?: number
+    homeDir?: string
+    signal?: AbortSignal
+    onOutput?: (chunk: { stream: 'stdout' | 'stderr'; text: string }) => void
+  }
 ): Promise<CommandExecutionOutput> {
   const trimmed = command.trim()
   const homeDir = options?.homeDir || os.homedir()
-  const timeoutMs = options?.timeoutMs ?? 20000
+  const timeoutMs = options?.timeoutMs ?? 90000
   const workspacePath =
     report.selectedWorkspace?.path && fs.existsSync(report.selectedWorkspace.path)
       ? report.selectedWorkspace.path
@@ -751,6 +1076,7 @@ export async function executeTestCliCommand(
   const baseEnv: NodeJS.ProcessEnv = {
     ...getAugmentedEnv(homeDir),
     AG_SANDBOX_HOST_INTERNAL: '1',
+    AG_HOST_WORKDIR: workspacePath,
     ORCA_OPENSHELL_DISABLE_POPUP: '1',
     PAGER: 'cat',
     GIT_PAGER: 'cat',
@@ -765,6 +1091,8 @@ export async function executeTestCliCommand(
       cwd: workspacePath,
       env: baseEnv,
       timeoutMs,
+      signal: options?.signal,
+      onOutput: options?.onOutput,
     })
     return {
       executed: true,
@@ -780,6 +1108,18 @@ export async function executeTestCliCommand(
 
   // 2. Sandbox Mode execution: prefer active tab sandbox or workspace-registered sandbox
   await refreshActiveSandboxesCache(true)
+  if (options?.signal?.aborted) {
+    return {
+      executed: true,
+      target: 'sandbox',
+      sandboxName: null,
+      cwd: `/sandbox/${projectName}`,
+      exitCode: 130,
+      stdout: '',
+      stderr: '\nCommand cancelled.',
+      durationMs: Date.now() - startTime,
+    }
+  }
   const liveSandboxes = listActiveSandboxes()
   const registryMap = readSandboxRegistryMap(homeDir)
   let targetSb: ActiveSandboxInfo | undefined = report.activeSandboxes?.[0]
@@ -796,10 +1136,28 @@ export async function executeTestCliCommand(
     }
   }
 
+  const targetReg = targetSb ? registryMap.get(targetSb.name) : undefined
+  const reuseAgySessionId =
+    targetSb && targetReg?.agent === 'antigravity' && targetReg.agentSessionId
+      ? targetReg.agentSessionId
+      : null
+
   const openshellBin = resolveOpenShellBinary(homeDir)
-  if (targetSb) {
+  if (targetSb && !reuseAgySessionId) {
     if (/stopped/i.test(targetSb.phase || '')) {
-      await resumeActiveSandbox(targetSb.name)
+      const resumeRes = await resumeActiveSandbox(targetSb.name)
+      if (!resumeRes.ok && /gateway|connect error|transport error/i.test(resumeRes.message)) {
+        return {
+          executed: true,
+          target: 'sandbox',
+          sandboxName: targetSb.name,
+          cwd: `/sandbox/${projectName}`,
+          exitCode: 1,
+          stdout: '',
+          stderr: resumeRes.message,
+          durationMs: Date.now() - startTime,
+        }
+      }
     }
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `openshell-testcmd-${targetSb.name}-`))
     const sshConfigPath = path.join(tmpDir, 'ssh_config')
@@ -824,7 +1182,13 @@ export async function executeTestCliCommand(
       const res = await runSpawnCaptured(
         'ssh',
         ['-T', '-o', 'ConnectTimeout=10', '-F', sshConfigPath, sshHost, remoteScript],
-        { cwd: workspacePath, env: baseEnv, timeoutMs }
+        {
+          cwd: workspacePath,
+          env: baseEnv,
+          timeoutMs,
+          signal: options?.signal,
+          onOutput: options?.onOutput,
+        }
       )
       return {
         executed: true,
@@ -849,13 +1213,16 @@ export async function executeTestCliCommand(
   const binDir = process.env.ORCA_OPENSHELL_BRIDGE_BIN_DIR || path.join(homeDir, '.local', 'bin')
   const agentBoxBin = path.join(binDir, 'agent-box')
   const execBin = fs.existsSync(agentBoxBin) ? agentBoxBin : 'agent-box'
+  const fallbackTimeoutMs = options?.timeoutMs ?? 115000
   const res = await runSpawnCaptured(execBin, ['agy-chat-exec', 'zsh', trimmed], {
     cwd: workspacePath,
     env: {
       ...baseEnv,
-      ORCA_AGENT_SESSION_ID: `panel-tester-${projectName}`,
+      ORCA_AGENT_SESSION_ID: reuseAgySessionId || `panel-tester-${projectName}`,
     },
-    timeoutMs: Math.min(Math.max(timeoutMs, 25000), 28000),
+    timeoutMs: fallbackTimeoutMs,
+    signal: options?.signal,
+    onOutput: options?.onOutput,
   })
   await refreshActiveSandboxesCache(true)
   const updatedRegistry = readSandboxRegistryMap(homeDir)

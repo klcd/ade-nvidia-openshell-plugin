@@ -15,6 +15,8 @@ export const panelState = {
   actionFilter: 'all',
   egressSearch: '',
   togglingSandbox: false,
+  activeCommandRunId: null as string | null,
+  activeCommandPollSeq: 0,
   lastL7Suggestion: null as L7PolicySuggestion | null,
   openApps: new Set<string>(),
   openCliRules: new Set<string>(),

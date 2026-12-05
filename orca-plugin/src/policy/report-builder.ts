@@ -27,8 +27,12 @@ import {
   getSandboxImagesReport,
   listActiveSandboxes,
   refreshActiveSandboxesCache,
+  refreshDockerContainersCache,
+  refreshGitAuthorCache,
   refreshSandboxImagesCache,
+  resolveGitAuthorIdentity,
   resolveOpenShellBinary,
+  resolveSandboxLocation,
 } from '../sandbox/sandbox-control.ts'
 import {
   getDefaultSandboxEnabled,
@@ -46,11 +50,21 @@ export async function buildPolicyReportAsync(options?: {
   binDir?: string
   orcaPolicyDir?: string
 }): Promise<PolicyInspectionReport> {
+  const homeDir = options?.homeDir || os.homedir()
   await Promise.all([
-    refreshOrcaContextCache(options?.homeDir),
+    refreshOrcaContextCache(homeDir),
     refreshActiveSandboxesCache(),
-    refreshSandboxImagesCache(false, options?.homeDir),
+    refreshSandboxImagesCache(false, homeDir),
+    refreshDockerContainersCache(false, homeDir),
   ])
+  const wsPath =
+    options?.workspacePath ||
+    discoverCurrentOrcaContext({
+      agent: options?.agent,
+      fallbackAgent: options?.fallbackAgent,
+      homeDir,
+    }).workspace.path
+  await refreshGitAuthorCache(wsPath, homeDir)
   return buildPolicyReport(options)
 }
 
@@ -570,6 +584,18 @@ export function buildPolicyReport(options?: {
     }),
   }
 
+  const activeAgentPolicy = agents[0]
+  const sandboxIdentity = {
+    containerUser: 'ubuntu',
+    gitAuthor: resolveGitAuthorIdentity(selectedWorkspace.path, homeDir),
+    providerProfile: activeAgentPolicy?.providerProfile || currentAgent,
+  }
+  const sandboxLocation = resolveSandboxLocation({
+    sandboxName: currentTabSandbox?.name,
+    projectName: wsName,
+    homeDir,
+  })
+
   return {
     generatedAt: new Date().toISOString(),
     sandboxEnabled: sandboxMode.enabled,
@@ -578,6 +604,8 @@ export function buildPolicyReport(options?: {
     sandboxIdleTimeoutSeconds,
     sandboxImages: getSandboxImagesReport(homeDir),
     setup,
+    sandboxIdentity,
+    sandboxLocation,
     selectedWorkspace,
     currentAgent,
     activeAgentSessions: context.activeAgentSessions,

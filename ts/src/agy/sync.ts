@@ -22,6 +22,32 @@ export function isSshControlAlive(state: AgyChatSandboxState): boolean {
   }
 }
 
+const SHARED_CACHE_PRUNE_NAMES = [
+  'node_modules',
+  '.next',
+  'target',
+  '.venv',
+  'venv',
+  '__pycache__',
+  '.pytest_cache',
+  '.mypy_cache',
+  '.ruff_cache',
+  '.turbo',
+  '.cache',
+  '.orca-openshell-l7-requests',
+];
+
+function buildFindPruneArgs(excludeGit: boolean): string[] {
+  const names = excludeGit ? ['.git', ...SHARED_CACHE_PRUNE_NAMES] : SHARED_CACHE_PRUNE_NAMES;
+  const args: string[] = ['('];
+  names.forEach((name, idx) => {
+    if (idx > 0) args.push('-o');
+    args.push('-name', name);
+  });
+  args.push(')', '-prune');
+  return args;
+}
+
 export function syncHostDeltaToSandbox(state: AgyChatSandboxState, sessionDir: string): void {
   const stampFile = path.join(sessionDir, 'host-sync.stamp');
   if (!fs.existsSync(stampFile)) {
@@ -33,13 +59,7 @@ export function syncHostDeltaToSandbox(state: AgyChatSandboxState, sessionDir: s
       'find',
       [
         '.',
-        '(',
-        '-name', '.git',
-        '-o', '-name', 'node_modules',
-        '-o', '-name', '.next',
-        '-o', '-name', 'target',
-        ')',
-        '-prune',
+        ...buildFindPruneArgs(true),
         '-o',
         '-type', 'f',
         '-newer', stampFile,
@@ -103,10 +123,11 @@ export function syncSandboxDeltaToHost(state: AgyChatSandboxState, sessionDir: s
   if (state.writePaths && state.writePaths.length === 0) return;
   const stampFile = path.join(sessionDir, 'host-sync.stamp');
   try {
+    const remotePruneExpr = SHARED_CACHE_PRUNE_NAMES.map(n => `-name ${n}`).join(' -o ');
     const remoteScript = [
       `cd ${shellQuote(state.containerRoot)} || exit 0`,
       `if [ ! -f /tmp/.orca_sync_marker ]; then touch /tmp/.orca_sync_marker; exit 0; fi`,
-      `find . \\( -name node_modules -o -name .next -o -name target \\) -prune -o -type f -newer /tmp/.orca_sync_marker -print > /tmp/.orca_changed_files`,
+      `find . \\( ${remotePruneExpr} \\) -prune -o -type f -newer /tmp/.orca_sync_marker -print > /tmp/.orca_changed_files`,
       `touch /tmp/.orca_sync_marker`,
       `if [ -s /tmp/.orca_changed_files ]; then tar -cf - -T /tmp/.orca_changed_files; fi`,
       `rm -f /tmp/.orca_changed_files`,

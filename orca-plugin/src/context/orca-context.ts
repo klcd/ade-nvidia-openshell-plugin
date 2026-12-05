@@ -193,7 +193,13 @@ export function resolveCurrentTabSandbox(params: {
     if (sb.agent !== currentAgent) return false
     const meta = registry.get(sb.name)
     if (meta) {
-      if (activeAgentSessionId && meta.agentSessionId && meta.agentSessionId !== activeAgentSessionId) {
+      const isPanelTester = Boolean(meta.agentSessionId?.startsWith('panel-tester-'))
+      if (
+        activeAgentSessionId &&
+        meta.agentSessionId &&
+        !isPanelTester &&
+        meta.agentSessionId !== activeAgentSessionId
+      ) {
         return false
       }
       if (activePaneKey && meta.terminalId && meta.terminalId !== activePaneKey && meta.terminalId !== activePanePrefix) {

@@ -3,12 +3,17 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
-import activate, { bridgeCommand, formatCliPolicySummary } from './worker.ts'
+import activate, {
+  bridgeCommand,
+  formatCliPolicySummary,
+  formatSandboxStatusTooltip,
+} from './worker.ts'
 import {
   addL7Policy,
   buildPolicyReport,
   evaluateCommandPolicy,
   getSandboxIdleTimeoutSeconds,
+  parseDockerContainersOutput,
   parseDockerImagesOutput,
   parsePermissionYaml,
   pruneSandboxRegistryEntry,
@@ -275,7 +280,8 @@ test('sandbox mode is off by default, configurable globally, and inherited per-w
     assert.match(toggleOnMsg, /On \(Enforced\)/)
     assert.equal(buildPolicyReport({ workspacePath: wtB, agent: 'claude' }).sandboxEnabled, true)
     assert.equal(statusBarUpdates.at(-1)?.text, 'Sandbox')
-    assert.match(statusBarUpdates.at(-1)?.tooltip || '', /Working inside.*OpenShell sandbox/i)
+    assert.match(statusBarUpdates.at(-1)?.tooltip || '', /Sandbox enforced/i)
+    assert.ok((statusBarUpdates.at(-1)?.tooltip || '').length <= 256)
 
     const toggleOffMsg = await statusBarToggleCmd({ workspacePath: wtB })
     assert.match(toggleOffMsg, /Off \(Host Mode\)/)
@@ -838,7 +844,182 @@ test('inspects sandbox container images, parses docker output, and reports image
   }
 })
 
+test('startCommandTest supports background execution, streaming output, and cancellation', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-cmd-run-test-'))
+  const wsDir = path.join(dir, 'ws')
+  fs.mkdirSync(wsDir, { recursive: true })
+  const modeFile = path.join(dir, 'sandbox-mode.json')
+  const prevModeFile = process.env.ORCA_OPENSHELL_MODE_FILE
+  const prevDef = process.env.ORCA_OPENSHELL_DEFAULT_ENABLED
+  process.env.ORCA_OPENSHELL_MODE_FILE = modeFile
+  delete process.env.ORCA_OPENSHELL_DEFAULT_ENABLED
 
+  try {
+    const panelHandlers = new Map<string, (input: any, context?: any) => any>()
+    activate({
+      hooks: { on: () => {} },
+      panels: {
+        handle: (name: string, fn: (input: any, context?: any) => any) => {
+          panelHandlers.set(name, fn)
+        },
+        post() {},
+      },
+      commands: { register: () => {} },
+      host: { call: async () => ({ ok: true }) },
+      log() {},
+    } as any)
 
+    const startCmd = panelHandlers.get('startCommandTest')
+    const getStatus = panelHandlers.get('getCommandTestStatus')
+    const cancelCmd = panelHandlers.get('cancelCommandTest')
+    assert.ok(startCmd)
+    assert.ok(getStatus)
+    assert.ok(cancelCmd)
+
+    // 1. Background command completes and captures stdout cleanly
+    const started = await startCmd!({
+      command: 'echo "async-ok"',
+      workspacePath: wsDir,
+      agent: 'claude',
+    })
+    assert.equal(started.status, 'running')
+    assert.ok(started.runId)
+
+    let latest = await getStatus!({ runId: started.runId })
+    for (let i = 0; i < 40 && latest.status === 'running'; i++) {
+      await new Promise(r => setTimeout(r, 50))
+      latest = await getStatus!({ runId: started.runId })
+    }
+    assert.equal(latest.status, 'done')
+    assert.equal(latest.evalResult.execution?.exitCode, 0)
+    assert.match(latest.evalResult.execution?.stdout || '', /async-ok/)
+
+    // 2. Cancelling a long-running command aborts immediately
+    const slowStart = await startCmd!({
+      command: 'sleep 20',
+      workspacePath: wsDir,
+      agent: 'claude',
+    })
+    assert.equal(slowStart.status, 'running')
+    const cancelRes = await cancelCmd!({ runId: slowStart.runId })
+    assert.equal(cancelRes.ok, true)
+    const afterCancel = await getStatus!({ runId: slowStart.runId })
+    assert.equal(afterCancel.status, 'cancelled')
+  } finally {
+    if (prevModeFile === undefined) delete process.env.ORCA_OPENSHELL_MODE_FILE
+    else process.env.ORCA_OPENSHELL_MODE_FILE = prevModeFile
+    if (prevDef === undefined) delete process.env.ORCA_OPENSHELL_DEFAULT_ENABLED
+    else process.env.ORCA_OPENSHELL_DEFAULT_ENABLED = prevDef
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('reports sandbox identity and container location in PolicyInspectionReport and footer tooltip', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-footer-info-test-'))
+  const wsDir = path.join(dir, 'my-project')
+  fs.mkdirSync(wsDir, { recursive: true })
+  try {
+    // Seed OpenShell gateway metadata, Docker colima context, and XDG git author identity
+    const gwDir = path.join(dir, '.config', 'openshell', 'gateways', 'openshell')
+    fs.mkdirSync(gwDir, { recursive: true })
+    fs.writeFileSync(path.join(dir, '.config', 'openshell', 'active_gateway'), 'openshell\n')
+    fs.writeFileSync(
+      path.join(gwDir, 'metadata.json'),
+      JSON.stringify({
+        name: 'openshell',
+        gateway_endpoint: 'https://localhost:17670',
+        is_remote: false,
+      })
+    )
+
+    const dockerMetaDir = path.join(dir, '.docker', 'contexts', 'meta', 'abc123')
+    fs.mkdirSync(dockerMetaDir, { recursive: true })
+    fs.writeFileSync(path.join(dir, '.docker', 'config.json'), JSON.stringify({ currentContext: 'colima' }))
+    fs.writeFileSync(
+      path.join(dockerMetaDir, 'meta.json'),
+      JSON.stringify({
+        Name: 'colima',
+        Endpoints: {
+          docker: { Host: 'unix:///Users/test/.colima/default/docker.sock' },
+        },
+      })
+    )
+
+    const gitCfgDir = path.join(dir, '.config', 'git')
+    fs.mkdirSync(gitCfgDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(gitCfgDir, 'config'),
+      '[user]\n\tname = Ada Lovelace\n\temail = ada@example.com\n'
+    )
+
+    const report = buildPolicyReport({
+      workspacePath: wsDir,
+      agent: 'antigravity',
+      homeDir: dir,
+    })
+
+    assert.equal(report.sandboxIdentity?.containerUser, 'ubuntu')
+    assert.equal(report.sandboxIdentity?.providerProfile, 'antigravity')
+    assert.equal(report.sandboxIdentity?.gitAuthor, 'Ada Lovelace <ada@example.com>')
+
+    assert.equal(report.sandboxLocation?.gatewayName, 'openshell')
+    assert.equal(report.sandboxLocation?.gatewayEndpoint, 'https://localhost:17670')
+    assert.equal(report.sandboxLocation?.isRemote, false)
+    assert.equal(report.sandboxLocation?.runtimeLabel, 'Colima Docker')
+    assert.equal(report.sandboxLocation?.dockerContext, 'colima')
+    assert.equal(report.sandboxLocation?.containerWorkdir, '/sandbox/my-project')
+
+    const parsedContainers = parseDockerContainersOutput(
+      [
+        '6530cc309f36\topenshell-default--ag-my-pro-2f154a1f-supervisor\tf1ec231b5dbe\tUp 4 minutes (healthy)',
+        'e0cc06d0b98a\topenshell-default--ag-my-pro-2f154a1f\topenshell-antigravity:latest\tUp 4 minutes',
+      ].join('\n')
+    )
+    assert.equal(parsedContainers.has('ag-my-pro'), true)
+    assert.equal(parsedContainers.get('ag-my-pro')?.id, 'e0cc06d0b98a')
+    assert.equal(parsedContainers.get('ag-my-pro')?.status, 'Up 4 minutes')
+
+    const activeTooltip = formatSandboxStatusTooltip({
+      report: {
+        ...report,
+        sandboxLocation: {
+          ...report.sandboxLocation!,
+          container: parsedContainers.get('ag-my-pro')!,
+        },
+      },
+      currentSb: {
+        name: 'ag-my-pro',
+        created: '2026-12-03 06:17:33',
+        phase: 'Ready',
+        agent: 'antigravity',
+      },
+      isPaused: false,
+      egressCount: 6,
+    })
+
+    assert.match(activeTooltip, /Sandbox ag-my-pro/i)
+    assert.match(activeTooltip, /As: ubuntu/)
+    assert.match(activeTooltip, /Google Antigravity \(antigravity\)/)
+    assert.match(activeTooltip, /Ada Lovelace <ada@example\.com>/)
+    assert.match(activeTooltip, /Colima Docker \(localhost:17670\)/)
+    assert.match(activeTooltip, /id e0cc06d0b98a/)
+    assert.match(activeTooltip, /\/sandbox\/my-project/)
+    assert.ok(activeTooltip.length <= 256, `tooltip too long: ${activeTooltip.length}`)
+
+    const idleTooltip = formatSandboxStatusTooltip({
+      report,
+      currentSb: null,
+      isPaused: false,
+      egressCount: 6,
+    })
+    assert.match(idleTooltip, /Sandbox enforced/i)
+    assert.match(idleTooltip, /As: ubuntu/)
+    assert.match(idleTooltip, /Colima Docker \(localhost:17670\)/)
+    assert.match(idleTooltip, /\/sandbox\/my-project/)
+    assert.ok(idleTooltip.length <= 256, `idle tooltip too long: ${idleTooltip.length}`)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
 
 

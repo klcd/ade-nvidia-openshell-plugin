@@ -41,6 +41,72 @@ import {
 } from './state.js';
 import { isSshControlAlive, syncSandboxDeltaToHost } from './sync.js';
 
+export interface AgyStartupErrorState {
+  message: string;
+  pid: number;
+  timestampMs: number;
+}
+
+export function getAgyErrorPath(sessionDir: string): string {
+  return path.join(sessionDir, 'error.json');
+}
+
+export function clearAgyStartupError(sessionDir: string): void {
+  try {
+    const errPath = getAgyErrorPath(sessionDir);
+    if (fs.existsSync(errPath)) fs.unlinkSync(errPath);
+  } catch {}
+}
+
+export function formatDaemonError(err: unknown): string {
+  if (err && typeof err === 'object') {
+    const stderr = (err as { stderr?: Buffer | string }).stderr;
+    if (stderr) {
+      const text = String(stderr).trim();
+      if (text) return text;
+    }
+    const msg = (err as { message?: unknown }).message;
+    if (typeof msg === 'string' && msg.trim()) return msg.trim();
+  }
+  return String(err || 'Unknown OpenShell sandbox startup error').trim();
+}
+
+export function writeAgyStartupError(sessionDir: string, message: string, pid = process.pid): void {
+  try {
+    fs.mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
+    const errPath = getAgyErrorPath(sessionDir);
+    const tmpPath = `${errPath}.${pid}.tmp`;
+    const payload: AgyStartupErrorState = {
+      message: String(message || 'OpenShell sandbox startup failed').trim(),
+      pid,
+      timestampMs: Date.now(),
+    };
+    fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), { mode: 0o600 });
+    fs.renameSync(tmpPath, errPath);
+  } catch {}
+}
+
+export function readAgyStartupError(
+  sessionDir: string,
+  minTimestampMs = 0
+): AgyStartupErrorState | null {
+  try {
+    const errPath = getAgyErrorPath(sessionDir);
+    if (!fs.existsSync(errPath)) return null;
+    const parsed = JSON.parse(fs.readFileSync(errPath, 'utf8')) as Partial<AgyStartupErrorState>;
+    if (!parsed || typeof parsed.message !== 'string' || !parsed.message.trim()) return null;
+    const ts = typeof parsed.timestampMs === 'number' ? parsed.timestampMs : 0;
+    if (minTimestampMs > 0 && ts > 0 && ts < minTimestampMs) return null;
+    return {
+      message: parsed.message,
+      pid: typeof parsed.pid === 'number' ? parsed.pid : 0,
+      timestampMs: ts,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function runAgyChatDaemon(
   sessionDirOrKey: string,
   projectRoot: string,
@@ -63,6 +129,7 @@ export async function runAgyChatDaemon(
     (sessionBase.startsWith('antigravity_') ? sessionBase : undefined);
 
   fs.mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
+  clearAgyStartupError(sessionDir);
   const lockPath = path.join(sessionDir, 'creating.lock');
   const statePath = path.join(sessionDir, 'state.json');
 
@@ -240,7 +307,9 @@ export async function runAgyChatDaemon(
       pid: process.pid,
     });
   } catch (err) {
-    logDebug(`Failed to start Antigravity Chat Mode sandbox ${sandboxName}: ${err}`);
+    const errMessage = formatDaemonError(err);
+    logDebug(`Failed to start Antigravity Chat Mode sandbox ${sandboxName}: ${errMessage}`);
+    writeAgyStartupError(sessionDir, errMessage);
     if (sandbox) sandbox.delete();
     else new OpenShellSandbox(sandboxName).delete();
     try {
@@ -546,11 +615,16 @@ export function wakeHibernatedAgySandbox(
   }
 }
 
-export function ensureAgySandboxReady(
+function sleepMs(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+export async function ensureAgySandboxReady(
   sessionDir: string,
   projectRoot: string,
-  harnessPid: number
-): AgyChatSandboxState {
+  harnessPid: number,
+  timeoutMs = 90000
+): Promise<AgyChatSandboxState> {
   const statePath = path.join(sessionDir, 'state.json');
   const lockPath = path.join(sessionDir, 'creating.lock');
   const hibernateLockPath = path.join(sessionDir, 'hibernating.lock');
@@ -566,7 +640,7 @@ export function ensureAgySandboxReady(
     } catch {
       break;
     }
-    execFileSync('sleep', ['0.15']);
+    await sleepMs(150);
   }
 
   const readStateRaw = (): AgyChatSandboxState | null => {
@@ -595,24 +669,32 @@ export function ensureAgySandboxReady(
           if (st?.ready && !st.hibernated && isSshControlAlive(st)) {
             return st;
           }
-          execFileSync('sleep', ['0.15']);
+          await sleepMs(150);
         }
       }
     }
   }
 
   let shouldSpawn = true;
+  let observedDaemonPid = 0;
   if (fs.existsSync(lockPath)) {
     try {
       const lockPid = Number(fs.readFileSync(lockPath, 'utf8').trim());
       if (isPidAlive(lockPid)) {
         shouldSpawn = false;
+        observedDaemonPid = lockPid;
       }
     } catch {}
   }
 
+  const waitStartedAt = Date.now();
+  let spawnedChildExited = false;
+  let spawnedChildError: string | null = null;
   if (shouldSpawn) {
-    const agentBoxBin = path.join(USER_HOME, '.local', 'bin', 'agent-box');
+    clearAgyStartupError(sessionDir);
+    const agentBoxBin =
+      process.env.ORCA_OPENSHELL_AGENT_BOX_BIN ||
+      path.join(USER_HOME, '.local', 'bin', 'agent-box');
     const child = spawn(
       agentBoxBin,
       ['agy-chat-daemon', sessionDir, projectRoot, String(harnessPid)],
@@ -626,14 +708,55 @@ export function ensureAgySandboxReady(
         },
       }
     );
+    observedDaemonPid = child.pid || 0;
+    child.once('error', err => {
+      spawnedChildError = formatDaemonError(err);
+      spawnedChildExited = true;
+    });
+    child.once('exit', () => {
+      spawnedChildExited = true;
+    });
     child.unref();
   }
 
-  const deadline = Date.now() + 60000;
+  const deadline = Date.now() + timeoutMs;
+  let sawCreatingLock = fs.existsSync(lockPath);
   while (Date.now() < deadline) {
     const st = readStateRaw();
     if (st?.ready && !st.hibernated && isSshControlAlive(st)) return st;
-    execFileSync('sleep', ['0.15']);
+
+    const startupErr = readAgyStartupError(sessionDir, shouldSpawn ? waitStartedAt - 1000 : 0);
+    if (startupErr) {
+      throw new Error(startupErr.message);
+    }
+    if (spawnedChildError) {
+      throw new Error(spawnedChildError);
+    }
+
+    if (fs.existsSync(lockPath)) {
+      sawCreatingLock = true;
+      try {
+        const currentLockPid = Number(fs.readFileSync(lockPath, 'utf8').trim());
+        if (currentLockPid > 1) observedDaemonPid = currentLockPid;
+      } catch {}
+    }
+
+    const lockClearedAfterStart = sawCreatingLock && !fs.existsSync(lockPath);
+    const daemonExited =
+      spawnedChildExited || (!shouldSpawn && observedDaemonPid > 1 && !isPidAlive(observedDaemonPid));
+    if (lockClearedAfterStart || daemonExited) {
+      const retryState = readStateRaw();
+      if (retryState?.ready && !retryState.hibernated && isSshControlAlive(retryState)) {
+        return retryState;
+      }
+      const lateErr = readAgyStartupError(sessionDir, shouldSpawn ? waitStartedAt - 1000 : 0);
+      if (lateErr) {
+        throw new Error(lateErr.message);
+      }
+      throw new Error('Antigravity OpenShell sandbox daemon exited before becoming ready.');
+    }
+
+    await sleepMs(150);
   }
 
   throw new Error('Timed out waiting for Antigravity OpenShell sandbox to become ready.');

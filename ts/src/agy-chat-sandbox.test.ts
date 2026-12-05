@@ -4,13 +4,18 @@ import path from 'path';
 import { describe, expect, test } from 'bun:test';
 import {
   acquireAgyExecLock,
+  clearAgyStartupError,
   detectBlockedEgress,
+  ensureAgySandboxReady,
+  formatDaemonError,
   getAgySessionDir,
   hasActiveAgyExecs,
+  readAgyStartupError,
   readLastAgyActivity,
   resolveAgyProjectRoot,
   touchAgyActivity,
   translateAgyCommandAndCwd,
+  writeAgyStartupError,
 } from './agy-chat-sandbox.js';
 import { getSandboxIdleTimeoutSeconds, unregisterSandboxSession } from './config.js';
 import { ensureValidHostTmpDir } from './sandbox.js';
@@ -183,6 +188,62 @@ describe('Antigravity Chat Mode OpenShell Sandbox Helpers', () => {
     } finally {
       if (prevTmp === undefined) delete process.env.TMPDIR;
       else process.env.TMPDIR = prevTmp;
+    }
+  });
+
+  test('ensureAgySandboxReady fails fast when daemon writes startup error or exits early', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-fastfail-test-'));
+    const sessionDir = path.join(tmpDir, 'session');
+    const failingScript = path.join(tmpDir, 'fake-agent-box.sh');
+    const prevBin = process.env.ORCA_OPENSHELL_AGENT_BOX_BIN;
+    try {
+      const formatted = formatDaemonError({ stderr: Buffer.from('connect error: gateway unreachable\n') });
+      expect(formatted).toBe('connect error: gateway unreachable');
+
+      writeAgyStartupError(sessionDir, 'gateway unavailable');
+      expect(readAgyStartupError(sessionDir)?.message).toBe('gateway unavailable');
+      clearAgyStartupError(sessionDir);
+      expect(readAgyStartupError(sessionDir)).toBeNull();
+
+      // Simulate daemon writing error.json and exiting immediately
+      fs.writeFileSync(
+        failingScript,
+        `#!/bin/sh
+cat > "$2/error.json" <<EOF
+{"message":"failed to connect to gateway 'openshell' at https://localhost:17670","pid":123,"timestampMs":${Date.now()}}
+EOF
+exit 1
+`,
+        { mode: 0o755 }
+      );
+      process.env.ORCA_OPENSHELL_AGENT_BOX_BIN = failingScript;
+
+      const start = Date.now();
+      let caught: Error | null = null;
+      try {
+        await ensureAgySandboxReady(sessionDir, tmpDir, process.pid, 15000);
+      } catch (err) {
+        caught = err as Error;
+      }
+      const elapsed = Date.now() - start;
+      expect(caught?.message).toContain('failed to connect to gateway');
+      expect(elapsed).toBeLessThan(2000);
+
+      // Simulate daemon exiting without writing error.json or state.json
+      fs.writeFileSync(failingScript, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+      const exitStart = Date.now();
+      let exitErr: Error | null = null;
+      try {
+        await ensureAgySandboxReady(sessionDir, tmpDir, process.pid, 15000);
+      } catch (err) {
+        exitErr = err as Error;
+      }
+      expect(exitErr?.message).toContain('exited before becoming ready');
+      expect(Date.now() - exitStart).toBeLessThan(2000);
+    } finally {
+      if (prevBin === undefined) delete process.env.ORCA_OPENSHELL_AGENT_BOX_BIN;
+      else process.env.ORCA_OPENSHELL_AGENT_BOX_BIN = prevBin;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

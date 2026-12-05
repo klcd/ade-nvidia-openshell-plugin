@@ -106,9 +106,28 @@ export async function runAgyChatExec(shellName: string, commandLine: string): Pr
 
   ensureValidHostTmpDir();
   const releaseExecLock = acquireAgyExecLock(sessionDir);
+  const cleanupAndExit = (sig: NodeJS.Signals) => {
+    touchAgyActivity(sessionDir);
+    releaseExecLock();
+    process.exit(128 + (os.constants.signals[sig] ?? 15));
+  };
+  const onSigInt = () => cleanupAndExit('SIGINT');
+  const onSigTerm = () => cleanupAndExit('SIGTERM');
+  const onSigHup = () => cleanupAndExit('SIGHUP');
+  process.on('SIGINT', onSigInt);
+  process.on('SIGTERM', onSigTerm);
+  process.on('SIGHUP', onSigHup);
+
   touchAgyActivity(sessionDir);
   try {
-    const state = ensureAgySandboxReady(sessionDir, projectRoot, harnessPid);
+    let state: AgyChatSandboxState;
+    try {
+      state = await ensureAgySandboxReady(sessionDir, projectRoot, harnessPid);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`${message}\n`);
+      return 1;
+    }
     syncHostDeltaToSandbox(state, sessionDir);
 
     const { translatedCommand, containerCwd } = translateAgyCommandAndCwd(
@@ -178,6 +197,9 @@ export async function runAgyChatExec(shellName: string, commandLine: string): Pr
 
     return exitCode;
   } finally {
+    process.off('SIGINT', onSigInt);
+    process.off('SIGTERM', onSigTerm);
+    process.off('SIGHUP', onSigHup);
     touchAgyActivity(sessionDir);
     releaseExecLock();
   }

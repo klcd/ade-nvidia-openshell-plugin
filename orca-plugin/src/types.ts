@@ -162,6 +162,30 @@ export interface SetupReadinessSummary {
   policies: SetupFileCheckItem[]
 }
 
+export interface SandboxRuntimeIdentity {
+  containerUser: string
+  gitAuthor: string | null
+  providerProfile: string
+}
+
+export interface SandboxContainerRuntimeInfo {
+  id: string
+  name: string
+  image: string
+  status: string
+}
+
+export interface SandboxLocationInfo {
+  gatewayName: string
+  gatewayEndpoint: string | null
+  isRemote: boolean
+  runtimeLabel: string
+  dockerContext: string | null
+  dockerEndpoint: string | null
+  containerWorkdir: string
+  container: SandboxContainerRuntimeInfo | null
+}
+
 export interface PolicyInspectionReport {
   generatedAt: string
   sandboxEnabled: boolean
@@ -170,6 +194,8 @@ export interface PolicyInspectionReport {
   sandboxIdleTimeoutSeconds: number
   sandboxImages: SandboxImagesReport
   setup: SetupReadinessSummary
+  sandboxIdentity?: SandboxRuntimeIdentity
+  sandboxLocation?: SandboxLocationInfo
   selectedWorkspace: WorkspaceEntry
   currentAgent: 'claude' | 'codex' | 'antigravity'
   activeAgentSessions: ActiveAgentSessionInfo[]
@@ -290,6 +316,17 @@ export interface CommandEvaluationResult {
   }>
   l7Suggestion?: L7PolicySuggestion
   execution?: CommandExecutionOutput
+}
+
+export interface CommandTestRunStatus {
+  runId: string
+  status: 'running' | 'done' | 'cancelled'
+  startedAtMs: number
+  elapsedMs: number
+  stdout: string
+  stderr: string
+  evalResult: CommandEvaluationResult
+  error?: string
 }
 
 export interface AddL7PolicyRequest {
