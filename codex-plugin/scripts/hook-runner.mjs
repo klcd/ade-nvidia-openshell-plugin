@@ -6,6 +6,7 @@ import {
   collectPolicyInspection,
   detectBlockedEgress,
   evaluateCommandPolicy,
+  redactSecrets,
 } from './lib/policy.mjs'
 import { detectContainerRuntime } from './lib/sandbox.mjs'
 import {
@@ -120,7 +121,7 @@ export function handlePreToolUse(input = {}, options = {}) {
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
         permissionDecision: 'deny',
-        permissionDecisionReason: evalResult.summary,
+        permissionDecisionReason: redactSecrets(evalResult.summary),
       },
     }
   }
@@ -135,10 +136,10 @@ export function handlePreToolUse(input = {}, options = {}) {
   if (runtime.insideContainer || underOrcaHarness || !mode.enabled) {
     if (explicitAsk) {
       return {
-        systemMessage: evalResult.summary,
+        systemMessage: redactSecrets(evalResult.summary),
         hookSpecificOutput: {
           hookEventName: 'PreToolUse',
-          additionalContext: `${evalResult.summary} (Explicit confirmation rule matched.)`,
+          additionalContext: redactSecrets(`${evalResult.summary} (Explicit confirmation rule matched.)`),
         },
       }
     }
@@ -151,7 +152,7 @@ export function handlePreToolUse(input = {}, options = {}) {
   const wrapped = `node ${shellQuote(execScript)} --cwd ${shellQuote(cwd)} --cmd-b64 ${shellQuote(cmdB64)}`
 
   return {
-    ...(explicitAsk ? { systemMessage: `${evalResult.summary} (Runs inside OpenShell sandbox.)` } : {}),
+    ...(explicitAsk ? { systemMessage: redactSecrets(`${evalResult.summary} (Runs inside OpenShell sandbox.)`) } : {}),
     hookSpecificOutput: {
       hookEventName: 'PreToolUse',
       permissionDecision: 'allow',
@@ -170,13 +171,17 @@ export function handlePostToolUse(input = {}) {
   const responseText = extractToolResponseText(input?.tool_response)
   if (!responseText) return {}
 
-  const blocked = detectBlockedEgress(commandLine, 1, responseText, '')
+  const blocked = detectBlockedEgress(redactSecrets(commandLine), 1, responseText, '')
   if (!blocked) return {}
+
+  const safeContext = redactSecrets(
+    `[OpenShell L7 Blocked] ${blocked.method} https://${blocked.host}:${blocked.port}${blocked.path} was denied by OpenShell proxy (${blocked.binary || '*'}). Use openshell_add_l7_rule (scope: "session" | "workspace" | "global") after getting user approval, then retry.`
+  )
 
   return {
     hookSpecificOutput: {
       hookEventName: 'PostToolUse',
-      additionalContext: `[OpenShell L7 Blocked] ${blocked.method} https://${blocked.host}:${blocked.port}${blocked.path} was denied by OpenShell proxy (${blocked.binary || '*'}). Use openshell_add_l7_rule (scope: "session" | "workspace" | "global") after getting user approval, then retry.`,
+      additionalContext: safeContext,
     },
   }
 }

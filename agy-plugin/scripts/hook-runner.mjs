@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url'
 import {
   collectPolicyInspection,
   evaluateCommandPolicy,
+  redactSecrets,
 } from './lib/policy.mjs'
 import { detectContainerRuntime } from './lib/sandbox.mjs'
 import {
@@ -99,7 +100,7 @@ function handlePreToolUse(input) {
   })
 
   if (evalResult.verdict === 'deny') {
-    return { decision: 'deny', reason: evalResult.summary }
+    return { decision: 'deny', reason: redactSecrets(evalResult.summary) }
   }
 
   const explicitAsk = (evalResult.matchedRules || []).some(r => r.action === 'ask')
@@ -112,7 +113,7 @@ function handlePreToolUse(input) {
   )
   if (runtime.insideContainer || underOrcaHarness || !mode.enabled) {
     if (explicitAsk) {
-      return { decision: 'ask', reason: evalResult.summary }
+      return { decision: 'ask', reason: redactSecrets(evalResult.summary) }
     }
     return {}
   }
@@ -123,7 +124,7 @@ function handlePreToolUse(input) {
 
   return {
     decision: explicitAsk ? 'ask' : 'allow',
-    ...(explicitAsk ? { reason: `${evalResult.summary} (runs inside OpenShell sandbox)` } : {}),
+    ...(explicitAsk ? { reason: redactSecrets(`${evalResult.summary} (runs inside OpenShell sandbox)`) } : {}),
     overwrite: {
       CommandLine: wrapped,
     },

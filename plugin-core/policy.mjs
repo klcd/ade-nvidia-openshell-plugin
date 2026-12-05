@@ -20,6 +20,86 @@ export const DEFAULT_L7_WILDCARD_BINARIES = [
   '/usr/bin/gh',
 ]
 
+const SENSITIVE_QUERY_PARAM_RE =
+  /([?&])(token|key|api_key|apikey|secret|password|passwd|access_token|auth|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token|credential|client_secret|refresh_token)=([^&\s"'`#<>]+)/gi
+
+const SENSITIVE_HEADER_NAME_RE =
+  /^(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|apikey|private-token)$|(?:auth|token|key|secret|pass|cookie|credential|sig)/i
+
+function redactHeaderFlagValue(headerName, rawValue) {
+  const val = String(rawValue || '').trim()
+  if (/^Bearer\s+/i.test(val)) return `${headerName}: Bearer [REDACTED]`
+  if (/^Basic\s+/i.test(val)) return `${headerName}: Basic [REDACTED]`
+  return `${headerName}: [REDACTED]`
+}
+
+/** Scrub credentials, auth headers, sensitive query params, and known tokens from text. */
+export function redactSecrets(text) {
+  if (text === null || text === undefined) return ''
+  let out = String(text)
+  if (!out) return ''
+
+  // Embedded URL credentials (scheme://user:pass@host or scheme://:pass@host)
+  out = out.replace(
+    /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)(?:[^/\s:@"'`]+:[^/\s@"'`]*|:[^/\s@"'`]+)@/g,
+    '$1[REDACTED]@'
+  )
+
+  // Sensitive URL query parameters (preserve parameter names)
+  out = out.replace(SENSITIVE_QUERY_PARAM_RE, '$1$2=[REDACTED]')
+
+  // CLI user credential flags (-u user:pass, --user user:pass)
+  out = out.replace(
+    /(^|\s)(--user(?:\s+|=))(?:"[^"]*"|'[^']*'|[^\s"']+)/g,
+    '$1$2[REDACTED]'
+  )
+  out = out.replace(
+    /(^|\s)(-u\s+)(?:"[^":]*:[^"]*"|'[^':]*:[^']*'|[^\s"']*:[^\s"']*)/g,
+    '$1$2[REDACTED]'
+  )
+
+  // CLI header flags (-H "Authorization: ...", --header '...')
+  out = out.replace(
+    /(^|\s)(-H|--header)((?:\s+|=)")([A-Za-z0-9-]+)\s*:\s*([^"\r\n]*)"/g,
+    (match, prefix, flag, sep, headerName, headerVal) =>
+      SENSITIVE_HEADER_NAME_RE.test(headerName)
+        ? `${prefix}${flag}${sep}${redactHeaderFlagValue(headerName, headerVal)}"`
+        : match
+  )
+  out = out.replace(
+    /(^|\s)(-H|--header)((?:\s+|=)')([A-Za-z0-9-]+)\s*:\s*([^'\r\n]*)'/g,
+    (match, prefix, flag, sep, headerName, headerVal) =>
+      SENSITIVE_HEADER_NAME_RE.test(headerName)
+        ? `${prefix}${flag}${sep}${redactHeaderFlagValue(headerName, headerVal)}'`
+        : match
+  )
+  out = out.replace(
+    /(^|\s)(-H\s+|--header(?:\s+|=))([A-Za-z0-9-]+):([^\s"']+)/g,
+    (match, prefix, flag, headerName, headerVal) =>
+      SENSITIVE_HEADER_NAME_RE.test(headerName)
+        ? `${prefix}${flag}${headerName}:[REDACTED]`
+        : match
+  )
+
+  // Authorization headers and Bearer / Basic schemes
+  out = out.replace(
+    /(Authorization\s*:\s*)(?:(Bearer|Basic)\s+([^\s"'`<>]+)|(?!Bearer\b|Basic\b)([^\r\n"'`<>]+))/gi,
+    (_, prefix, scheme) => (scheme ? `${prefix}${scheme} [REDACTED]` : `${prefix}[REDACTED]`)
+  )
+  out = out.replace(/\b(Bearer)\s+([^\s"'`<>]+)/gi, '$1 [REDACTED]')
+  out = out.replace(/\b(Basic)\s+([A-Za-z0-9+/=_-]{4,}|\[REDACTED\])/gi, '$1 [REDACTED]')
+
+  // Well-known token shapes
+  out = out.replace(/\bgithub_pat_[A-Za-z0-9_]{4,}/g, '[REDACTED]')
+  out = out.replace(/\bgh[pousr]_[A-Za-z0-9_]{4,}/g, '[REDACTED]')
+  out = out.replace(/\bsk-ant-[A-Za-z0-9_-]{4,}/g, '[REDACTED]')
+  out = out.replace(/\bsk-[A-Za-z0-9_-]{6,}/g, '[REDACTED]')
+  out = out.replace(/\bxox[baprs]-[A-Za-z0-9-]{4,}/g, '[REDACTED]')
+  out = out.replace(/\bAKIA[A-Za-z0-9]{4,}/g, '[REDACTED]')
+
+  return out
+}
+
 export function parseOpenShellPolicyFile(filePath) {
   const result = { readOnly: [], readWrite: [], endpoints: [], landlock: undefined, includeWorkdir: undefined }
   if (!filePath || !fs.existsSync(filePath)) return result
@@ -239,9 +319,9 @@ export function detectBlockedEgress(commandLine, exitCode, stdoutText = '', stde
             host: String(rm.host),
             port: Number(rm.port || 443),
             method: String(rm.method || 'GET').toUpperCase(),
-            path: String(rm.path || '/**'),
+            path: redactSecrets(String(rm.path || '/**')),
             binary: String(rm.binary || '*'),
-            commandLine: String(commandLine || '').trim(),
+            commandLine: redactSecrets(String(commandLine || '').trim()),
           }
         }
       } catch {}
@@ -271,7 +351,7 @@ export function detectBlockedEgress(commandLine, exitCode, stdoutText = '', stde
       method,
       path: cleanPath,
       binary: '*',
-      commandLine: String(commandLine || '').trim(),
+      commandLine: redactSecrets(String(commandLine || '').trim()),
     }
   }
   return null
@@ -310,7 +390,8 @@ export function persistL7PolicyToJsonFile({
       ep = { host, port, protocol: 'rest', enforcement: 'enforce' }
       endpoints.push(ep)
     }
-    if (triggerCommand?.trim()) ep.trigger_command = triggerCommand.trim()
+    const safeTriggerCommand = redactSecrets(String(triggerCommand || '').trim())
+    if (safeTriggerCommand) ep.trigger_command = safeTriggerCommand
     delete ep.access
 
     if (action === 'allow') {
@@ -560,6 +641,7 @@ export function createPolicy(rawConfig = AGENT_CONFIG) {
     }
 
     let l7Suggestion
+    const safeTriggerCommand = redactSecrets(trimmed)
     const urlMatch = /(https?):\/\/([a-zA-Z0-9.-]+)(?::(\d+))?(\/[^\s"']*)?/.exec(trimmed)
     if (urlMatch) {
       const host = urlMatch[2].toLowerCase()
@@ -579,7 +661,7 @@ export function createPolicy(rawConfig = AGENT_CONFIG) {
         method,
         path: rawPath.endsWith('*') ? rawPath : `${rawPath.replace(/\/$/, '') || ''}/**`,
         binary: '*',
-        triggerCommand: trimmed,
+        triggerCommand: safeTriggerCommand,
       }
       const matchedEp = (report.endpoints || []).find(ep => ep.host.toLowerCase() === host)
       sandboxChecks.push(
@@ -604,7 +686,7 @@ export function createPolicy(rawConfig = AGENT_CONFIG) {
         method: /gh\s+(?:pr|issue)\s+(?:create|edit|comment|merge|close)/i.test(trimmed) ? 'POST' : 'GET',
         path: '/repos/**',
         binary: '/usr/bin/gh',
-        triggerCommand: trimmed,
+        triggerCommand: safeTriggerCommand,
       }
     } else if (/^(?:npm|npx|bun|pnpm)\s+/.test(trimmed)) {
       l7Suggestion = {
@@ -615,7 +697,7 @@ export function createPolicy(rawConfig = AGENT_CONFIG) {
         method: 'GET',
         path: '/**',
         binary: '*',
-        triggerCommand: trimmed,
+        triggerCommand: safeTriggerCommand,
       }
     }
 
@@ -625,7 +707,7 @@ export function createPolicy(rawConfig = AGENT_CONFIG) {
   function addL7Policy(req, { openshellBin, env, activeSandboxes = [], homeDir = getHomeDir() }) {
     const host = String(req.host || '').trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '')
     if (!host || !/^[a-zA-Z0-9.-]+$/.test(host)) {
-      return { ok: false, scope: req.scope, message: `Invalid hostname '${req.host}'.` }
+      return { ok: false, scope: req.scope, message: redactSecrets(`Invalid hostname '${req.host}'.`) }
     }
     const port = Number(req.port || 443)
     const action = req.action === 'deny' ? 'deny' : 'allow'
@@ -639,6 +721,7 @@ export function createPolicy(rawConfig = AGENT_CONFIG) {
         .trim()
         .replace(/[^a-zA-Z0-9_-]/g, '_') || 'custom_l7'
     const normWs = normalizeWorktreePath(req.workspacePath || process.cwd())
+    const safeTriggerCommand = redactSecrets(String(req.triggerCommand || '').trim())
 
     let targetFile
     if (req.scope === 'workspace' || req.scope === 'global') {
@@ -655,7 +738,7 @@ export function createPolicy(rawConfig = AGENT_CONFIG) {
         method,
         urlPath,
         effectiveBinaries,
-        triggerCommand: req.triggerCommand,
+        triggerCommand: safeTriggerCommand,
       })
       state.removeSessionEgressRule({ workspacePath: normWs, host, port }, homeDir)
     }
@@ -686,7 +769,11 @@ export function createPolicy(rawConfig = AGENT_CONFIG) {
     }
 
     if (req.scope === 'session' && targetSandboxes.length > 0 && appliedSandboxes.length === 0 && liveErrors.length > 0) {
-      return { ok: false, scope: 'session', message: `Failed to update live sandbox policy: ${liveErrors.join('; ')}` }
+      return {
+        ok: false,
+        scope: 'session',
+        message: redactSecrets(`Failed to update live sandbox policy: ${liveErrors.join('; ')}`),
+      }
     }
 
     if (req.scope === 'session') {
@@ -702,7 +789,7 @@ export function createPolicy(rawConfig = AGENT_CONFIG) {
           method,
           path: urlPath,
           binary,
-          ...(req.triggerCommand?.trim() ? { triggerCommand: req.triggerCommand.trim() } : {}),
+          ...(safeTriggerCommand ? { triggerCommand: safeTriggerCommand } : {}),
         },
         homeDir
       )
@@ -714,12 +801,20 @@ export function createPolicy(rawConfig = AGENT_CONFIG) {
         : `Saved L7 ${action.toUpperCase()} (${method} https://${host}:${port}${urlPath}) to ${targetFile}`,
     ]
     if (appliedSandboxes.length > 0) parts.push(`Live on: ${appliedSandboxes.join(', ')}`)
-    return { ok: true, scope: req.scope, targetFile, appliedSandboxes, message: parts.join(' — ') }
+    return {
+      ok: true,
+      scope: req.scope,
+      targetFile,
+      appliedSandboxes,
+      ...(safeTriggerCommand ? { triggerCommand: safeTriggerCommand } : {}),
+      message: redactSecrets(parts.join(' — ')),
+    }
   }
 
   return {
     config,
     DEFAULT_L7_WILDCARD_BINARIES,
+    redactSecrets,
     parseOpenShellPolicyFile,
     parsePermissionYaml,
     collectPolicyInspection,
