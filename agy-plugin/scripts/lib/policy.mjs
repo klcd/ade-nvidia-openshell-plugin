@@ -1,14 +1,14 @@
+// Generated from plugin-core/ by scripts/build-plugins.ts — do not edit directly
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
+import { AGENT_CONFIG, normalizeAgentConfig } from './agent-config.mjs'
 import {
+  createState,
   getHomeDir,
   getOrcaPolicyDir,
   normalizeWorktreePath,
   readJsonSafe,
-  readSessionEgressEntries,
-  recordSessionEgressRule,
-  removeSessionEgressRule,
   withStateLock,
   writeJsonAtomic,
 } from './state.mjs'
@@ -214,95 +214,6 @@ function loadPermissionRulesFromDir(dirPath, scope) {
   return out
 }
 
-export function collectPolicyInspection({ workspacePath, activeSandboxes = [], homeDir = getHomeDir() }) {
-  const normWs = normalizeWorktreePath(workspacePath)
-  const orcaPolicyDir = getOrcaPolicyDir(homeDir)
-  const candidateFiles = []
-
-  for (const jsonName of ['antigravity.json', 'agy.json']) {
-    const p = path.join(orcaPolicyDir, jsonName)
-    if (fs.existsSync(p)) {
-      candidateFiles.push(p)
-      break
-    }
-  }
-  for (const yamlName of ['default.yaml', 'antigravity.yaml']) {
-    const p = path.join(homeDir, '.agents', 'policies', yamlName)
-    if (fs.existsSync(p)) candidateFiles.push(p)
-  }
-
-  const projectPolDir = path.join(normWs, '.agents', 'policies')
-  if (fs.existsSync(projectPolDir)) {
-    try {
-      for (const file of fs.readdirSync(projectPolDir).sort()) {
-        if (file.endsWith('.json') || file.endsWith('.yaml') || file.endsWith('.yml')) {
-          candidateFiles.push(path.join(projectPolDir, file))
-        }
-      }
-    } catch {}
-  }
-
-  const readOnlySet = new Set()
-  const readWriteSet = new Set()
-  const endpoints = []
-  let landlock = 'hard_requirement'
-  let includeWorkdir = true
-
-  for (const filePath of candidateFiles) {
-    const parsed = parseOpenShellPolicyFile(filePath)
-    if (parsed.landlock) landlock = parsed.landlock
-    if (typeof parsed.includeWorkdir === 'boolean') includeWorkdir = parsed.includeWorkdir
-    for (const ro of parsed.readOnly) readOnlySet.add(ro)
-    for (const rw of parsed.readWrite) readWriteSet.add(rw)
-    endpoints.push(...parsed.endpoints)
-  }
-
-  const activeNames = new Set(activeSandboxes.map(s => s.name))
-  const sessionEntries = readSessionEgressEntries(homeDir).filter(item => {
-    const sameWs = !item.workspacePath || normalizeWorktreePath(item.workspacePath) === normWs
-    const sbMatch = !item.sandboxName || activeNames.size === 0 || activeNames.has(item.sandboxName)
-    return sameWs && sbMatch
-  })
-
-  for (const entry of sessionEntries) {
-    endpoints.push({
-      policyName: entry.ruleName || 'session_temp_l7',
-      source: 'Session (Temporary)',
-      sourcePath: '',
-      isTemporary: true,
-      sandboxName: entry.sandboxName || '',
-      host: entry.host,
-      port: Number(entry.port || 443),
-      protocol: 'rest',
-      access: 'l7-rules',
-      enforcement: 'enforce',
-      binaries: entry.binary && entry.binary !== '*' ? [entry.binary] : DEFAULT_L7_WILDCARD_BINARIES,
-      l7Rules: [
-        {
-          action: entry.action === 'deny' ? 'deny' : 'allow',
-          method: entry.method || 'GET',
-          path: entry.path || '/**',
-        },
-      ],
-    })
-  }
-
-  const cliRules = [
-    ...loadPermissionRulesFromDir(path.join(homeDir, '.agents', 'permissions'), 'global'),
-    ...loadPermissionRulesFromDir(path.join(normWs, '.agents', 'permissions'), 'workspace'),
-  ]
-
-  return {
-    landlock,
-    includeWorkdir,
-    readOnly: [...readOnlySet],
-    readWrite: [...readWriteSet],
-    endpoints,
-    cliRules,
-    policyFiles: candidateFiles,
-  }
-}
-
 function matchesCommandRule(command, pattern) {
   const normCmd = command.trim()
   const normPat = pattern.trim()
@@ -314,121 +225,6 @@ function matchesCommandRule(command, pattern) {
     return normCmd.startsWith(normPat.slice(0, -1))
   }
   return normCmd === normPat
-}
-
-export function evaluateCommandPolicy(command, report) {
-  const trimmed = String(command || '').trim()
-  const cliRules = report.cliRules || []
-  const matchedRules = cliRules.filter(
-    r => (r.tool === 'Bash' || r.tool === 'run_command') && matchesCommandRule(trimmed, r.pattern)
-  )
-  const denies = matchedRules.filter(r => r.action === 'deny')
-  const asks = matchedRules.filter(r => r.action === 'ask')
-  const allows = matchedRules.filter(r => r.action === 'allow')
-
-  let verdict = 'ask'
-  let summary = 'Unlisted command — follows Antigravity command policy inside sandbox.'
-
-  if (denies.length > 0) {
-    verdict = 'deny'
-    summary = `Blocked by ${denies[0].scope} policy '${denies[0].groupName}' (${denies[0].raw}).`
-  } else if (asks.length > 0) {
-    verdict = 'ask'
-    summary = `Requires confirmation per ${asks[0].scope} policy '${asks[0].groupName}' (${asks[0].raw}).`
-  } else if (allows.length > 0) {
-    verdict = 'allow'
-    summary = `Allowed by ${allows[0].scope} policy '${allows[0].groupName}' (${allows[0].raw}).`
-  }
-
-  const sandboxChecks = []
-  if (!report.sandboxEnabled && !report.insideContainer) {
-    sandboxChecks.push({
-      layer: 'OpenShell Sandbox',
-      status: 'warn',
-      detail: 'Host Mode active — runs unsandboxed on host unless Sandbox Mode is enabled.',
-    })
-  }
-
-  const writesSystemPath =
-    /(?:^|\s)(?:\/etc|\/bin|\/usr|\/lib|\/System|\/Users)(?:\/|\s|$)/.test(trimmed) &&
-    /\b(?:rm|mv|cp|touch|chmod|chown|tee|dd|mkfs)\b|>/.test(trimmed)
-
-  if (writesSystemPath) {
-    sandboxChecks.push({
-      layer: `Landlock (${report.landlock || 'hard_requirement'})`,
-      status: 'block',
-      detail: 'Landlock blocks writes outside /sandbox/<workspace> and /tmp.',
-    })
-    verdict = 'deny'
-  } else {
-    sandboxChecks.push({
-      layer: `Landlock (${report.landlock || 'hard_requirement'})`,
-      status: 'pass',
-      detail: `RW: /sandbox/${report.projectName} & /tmp`,
-    })
-  }
-
-  let l7Suggestion
-  const urlMatch = /(https?):\/\/([a-zA-Z0-9.-]+)(?::(\d+))?(\/[^\s"']*)?/.exec(trimmed)
-  if (urlMatch) {
-    const host = urlMatch[2].toLowerCase()
-    const port = Number(urlMatch[3] || (urlMatch[1].toLowerCase() === 'http' ? 80 : 443))
-    const rawPath = (urlMatch[4] || '/**').split('?')[0] || '/**'
-    const methodMatch = /(?:-X|--request)\s+['"]?(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)['"]?/i.exec(trimmed)
-    const method = methodMatch
-      ? methodMatch[1].toUpperCase()
-      : /\s(?:-d|--data|--data-raw|--data-binary)\s/.test(trimmed)
-        ? 'POST'
-        : 'GET'
-    l7Suggestion = {
-      ruleName: `${host.replace(/[^a-z0-9]+/g, '_')}_l7`,
-      host,
-      port,
-      action: 'allow',
-      method,
-      path: rawPath.endsWith('*') ? rawPath : `${rawPath.replace(/\/$/, '') || ''}/**`,
-      binary: '*',
-      triggerCommand: trimmed,
-    }
-    const matchedEp = (report.endpoints || []).find(ep => ep.host.toLowerCase() === host)
-    sandboxChecks.push(
-      matchedEp
-        ? {
-            layer: 'L7 Egress Proxy',
-            status: 'pass',
-            detail: `Host ${host}:${matchedEp.port} matched (${matchedEp.source}).`,
-          }
-        : {
-            layer: 'L7 Egress Proxy',
-            status: 'block',
-            detail: `Host ${host}:${port} has no L7 allow rule — proxy will prompt or block.`,
-          }
-    )
-  } else if (/^gh\s+/.test(trimmed)) {
-    l7Suggestion = {
-      ruleName: 'github_l7',
-      host: 'api.github.com',
-      port: 443,
-      action: 'allow',
-      method: /gh\s+(?:pr|issue)\s+(?:create|edit|comment|merge|close)/i.test(trimmed) ? 'POST' : 'GET',
-      path: '/repos/**',
-      binary: '/usr/bin/gh',
-      triggerCommand: trimmed,
-    }
-  } else if (/^(?:npm|npx|bun|pnpm)\s+/.test(trimmed)) {
-    l7Suggestion = {
-      ruleName: 'npm_registry_l7',
-      host: 'registry.npmjs.org',
-      port: 443,
-      action: 'allow',
-      method: 'GET',
-      path: '/**',
-      binary: '*',
-      triggerCommand: trimmed,
-    }
-  }
-
-  return { command: trimmed, verdict, summary, matchedRules, sandboxChecks, l7Suggestion }
 }
 
 export function detectBlockedEgress(commandLine, exitCode, stdoutText = '', stderrText = '') {
@@ -535,101 +331,6 @@ export function persistL7PolicyToJsonFile({
   })
 }
 
-export function addL7Policy(req, { openshellBin, env, activeSandboxes = [], homeDir = getHomeDir() }) {
-  const host = String(req.host || '').trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '')
-  if (!host || !/^[a-zA-Z0-9.-]+$/.test(host)) {
-    return { ok: false, scope: req.scope, message: `Invalid hostname '${req.host}'.` }
-  }
-  const port = Number(req.port || 443)
-  const action = req.action === 'deny' ? 'deny' : 'allow'
-  const method = String(req.method || 'GET').trim().toUpperCase() || 'GET'
-  const rawPath = String(req.path || '/**').trim()
-  const urlPath = rawPath.startsWith('/') ? rawPath : `/${rawPath}`
-  const binary = String(req.binary || '*').trim() || '*'
-  const effectiveBinaries = binary === '*' ? DEFAULT_L7_WILDCARD_BINARIES : [binary]
-  const ruleName =
-    String(req.ruleName || `${host.replace(/[^a-zA-Z0-9]+/g, '_')}_l7`)
-      .trim()
-      .replace(/[^a-zA-Z0-9_-]/g, '_') || 'custom_l7'
-  const normWs = normalizeWorktreePath(req.workspacePath || process.cwd())
-
-  let targetFile
-  if (req.scope === 'workspace' || req.scope === 'global') {
-    targetFile =
-      req.scope === 'workspace'
-        ? path.join(normWs, '.agents', 'policies', 'l7-custom.json')
-        : path.join(getOrcaPolicyDir(homeDir), 'antigravity.json')
-    persistL7PolicyToJsonFile({
-      targetFile,
-      ruleName,
-      host,
-      port,
-      action,
-      method,
-      urlPath,
-      effectiveBinaries,
-      triggerCommand: req.triggerCommand,
-    })
-    removeSessionEgressRule({ workspacePath: normWs, host, port }, homeDir)
-  }
-
-  const targetSandboxes = req.sandboxName
-    ? [req.sandboxName]
-    : activeSandboxes.filter(s => String(s.phase || '').toLowerCase() === 'ready').map(s => s.name)
-  const binFlags = effectiveBinaries.flatMap(b => ['--binary', b])
-  const appliedSandboxes = []
-  const liveErrors = []
-
-  for (const sbName of targetSandboxes) {
-    try {
-      execFileSync(
-        openshellBin || 'openshell',
-        ['policy', 'update', sbName, '--rule-name', ruleName, ...binFlags, '--add-endpoint', `${host}:${port}:read-write:rest:enforce`],
-        { encoding: 'utf8', timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'], env }
-      )
-      execFileSync(
-        openshellBin || 'openshell',
-        ['policy', 'update', sbName, '--rule-name', ruleName, ...binFlags, action === 'allow' ? '--add-allow' : '--add-deny', `${host}:${port}:${method}:${urlPath}`],
-        { encoding: 'utf8', timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'], env }
-      )
-      appliedSandboxes.push(sbName)
-    } catch (err) {
-      liveErrors.push(`${sbName}: ${err?.stderr?.toString()?.trim() || err?.message || String(err)}`)
-    }
-  }
-
-  if (req.scope === 'session' && targetSandboxes.length > 0 && appliedSandboxes.length === 0 && liveErrors.length > 0) {
-    return { ok: false, scope: 'session', message: `Failed to update live sandbox policy: ${liveErrors.join('; ')}` }
-  }
-
-  if (req.scope === 'session') {
-    recordSessionEgressRule(
-      {
-        sandboxName: appliedSandboxes[0] || req.sandboxName || undefined,
-        workspacePath: normWs,
-        agent: 'antigravity',
-        ruleName,
-        host,
-        port,
-        action,
-        method,
-        path: urlPath,
-        binary,
-        ...(req.triggerCommand?.trim() ? { triggerCommand: req.triggerCommand.trim() } : {}),
-      },
-      homeDir
-    )
-  }
-
-  const parts = [
-    req.scope === 'session'
-      ? `Added temporary L7 ${action.toUpperCase()} (${method} https://${host}:${port}${urlPath})`
-      : `Saved L7 ${action.toUpperCase()} (${method} https://${host}:${port}${urlPath}) to ${targetFile}`,
-  ]
-  if (appliedSandboxes.length > 0) parts.push(`Live on: ${appliedSandboxes.join(', ')}`)
-  return { ok: true, scope: req.scope, targetFile, appliedSandboxes, message: parts.join(' — ') }
-}
-
 export function mergePolicyFiles(filePaths, extraSessionEntries = []) {
   const merged = {
     version: 1,
@@ -711,3 +412,330 @@ export function mergePolicyFiles(filePaths, extraSessionEntries = []) {
   merged.filesystem_policy.read_write = [...rwSet]
   return merged
 }
+
+/** Create parameterized policy helpers bound to an agent config. */
+export function createPolicy(rawConfig = AGENT_CONFIG) {
+  const config = normalizeAgentConfig(rawConfig)
+  const state = createState(config)
+  const allowedCliTools = new Set(config.cliRuleTools)
+
+  function collectPolicyInspection({ workspacePath, activeSandboxes = [], homeDir = getHomeDir() }) {
+    const normWs = normalizeWorktreePath(workspacePath)
+    const orcaPolicyDir = getOrcaPolicyDir(homeDir)
+    const candidateFiles = []
+
+    for (const jsonName of config.fallbackPolicyJson) {
+      const p = path.join(orcaPolicyDir, jsonName)
+      if (fs.existsSync(p)) {
+        candidateFiles.push(p)
+        break
+      }
+    }
+    for (const yamlName of config.fallbackPolicyYaml) {
+      const p = path.join(homeDir, '.agents', 'policies', yamlName)
+      if (fs.existsSync(p)) candidateFiles.push(p)
+    }
+
+    const projectPolDir = path.join(normWs, '.agents', 'policies')
+    if (fs.existsSync(projectPolDir)) {
+      try {
+        for (const file of fs.readdirSync(projectPolDir).sort()) {
+          if (file.endsWith('.json') || file.endsWith('.yaml') || file.endsWith('.yml')) {
+            candidateFiles.push(path.join(projectPolDir, file))
+          }
+        }
+      } catch {}
+    }
+
+    const readOnlySet = new Set()
+    const readWriteSet = new Set()
+    const endpoints = []
+    let landlock = 'hard_requirement'
+    let includeWorkdir = true
+
+    for (const filePath of candidateFiles) {
+      const parsed = parseOpenShellPolicyFile(filePath)
+      if (parsed.landlock) landlock = parsed.landlock
+      if (typeof parsed.includeWorkdir === 'boolean') includeWorkdir = parsed.includeWorkdir
+      for (const ro of parsed.readOnly) readOnlySet.add(ro)
+      for (const rw of parsed.readWrite) readWriteSet.add(rw)
+      endpoints.push(...parsed.endpoints)
+    }
+
+    const activeNames = new Set(activeSandboxes.map(s => s.name))
+    const sessionEntries = state.readSessionEgressEntries(homeDir).filter(item => {
+      const sameWs = !item.workspacePath || normalizeWorktreePath(item.workspacePath) === normWs
+      const sbMatch = !item.sandboxName || activeNames.size === 0 || activeNames.has(item.sandboxName)
+      return sameWs && sbMatch
+    })
+
+    for (const entry of sessionEntries) {
+      endpoints.push({
+        policyName: entry.ruleName || 'session_temp_l7',
+        source: 'Session (Temporary)',
+        sourcePath: '',
+        isTemporary: true,
+        sandboxName: entry.sandboxName || '',
+        host: entry.host,
+        port: Number(entry.port || 443),
+        protocol: 'rest',
+        access: 'l7-rules',
+        enforcement: 'enforce',
+        binaries: entry.binary && entry.binary !== '*' ? [entry.binary] : DEFAULT_L7_WILDCARD_BINARIES,
+        l7Rules: [
+          {
+            action: entry.action === 'deny' ? 'deny' : 'allow',
+            method: entry.method || 'GET',
+            path: entry.path || '/**',
+          },
+        ],
+      })
+    }
+
+    const cliRules = [
+      ...loadPermissionRulesFromDir(path.join(homeDir, '.agents', 'permissions'), 'global'),
+      ...loadPermissionRulesFromDir(path.join(normWs, '.agents', 'permissions'), 'workspace'),
+    ]
+
+    return {
+      landlock,
+      includeWorkdir,
+      readOnly: [...readOnlySet],
+      readWrite: [...readWriteSet],
+      endpoints,
+      cliRules,
+      policyFiles: candidateFiles,
+    }
+  }
+
+  function evaluateCommandPolicy(command, report) {
+    const trimmed = String(command || '').trim()
+    const cliRules = report.cliRules || []
+    const matchedRules = cliRules.filter(
+      r => allowedCliTools.has(r.tool) && matchesCommandRule(trimmed, r.pattern)
+    )
+    const denies = matchedRules.filter(r => r.action === 'deny')
+    const asks = matchedRules.filter(r => r.action === 'ask')
+    const allows = matchedRules.filter(r => r.action === 'allow')
+
+    let verdict = 'ask'
+    let summary = config.unlistedCommandSummary
+
+    if (denies.length > 0) {
+      verdict = 'deny'
+      summary = `Blocked by ${denies[0].scope} policy '${denies[0].groupName}' (${denies[0].raw}).`
+    } else if (asks.length > 0) {
+      verdict = 'ask'
+      summary = `Requires confirmation per ${asks[0].scope} policy '${asks[0].groupName}' (${asks[0].raw}).`
+    } else if (allows.length > 0) {
+      verdict = 'allow'
+      summary = `Allowed by ${allows[0].scope} policy '${allows[0].groupName}' (${allows[0].raw}).`
+    }
+
+    const sandboxChecks = []
+    if (!report.sandboxEnabled && !report.insideContainer) {
+      sandboxChecks.push({
+        layer: 'OpenShell Sandbox',
+        status: 'warn',
+        detail: 'Host Mode active — runs unsandboxed on host unless Sandbox Mode is enabled.',
+      })
+    }
+
+    const writesSystemPath =
+      /(?:^|\s)(?:\/etc|\/bin|\/usr|\/lib|\/System|\/Users)(?:\/|\s|$)/.test(trimmed) &&
+      /\b(?:rm|mv|cp|touch|chmod|chown|tee|dd|mkfs)\b|>/.test(trimmed)
+
+    if (writesSystemPath) {
+      sandboxChecks.push({
+        layer: `Landlock (${report.landlock || 'hard_requirement'})`,
+        status: 'block',
+        detail: 'Landlock blocks writes outside /sandbox/<workspace> and /tmp.',
+      })
+      verdict = 'deny'
+    } else {
+      sandboxChecks.push({
+        layer: `Landlock (${report.landlock || 'hard_requirement'})`,
+        status: 'pass',
+        detail: `RW: /sandbox/${report.projectName} & /tmp`,
+      })
+    }
+
+    let l7Suggestion
+    const urlMatch = /(https?):\/\/([a-zA-Z0-9.-]+)(?::(\d+))?(\/[^\s"']*)?/.exec(trimmed)
+    if (urlMatch) {
+      const host = urlMatch[2].toLowerCase()
+      const port = Number(urlMatch[3] || (urlMatch[1].toLowerCase() === 'http' ? 80 : 443))
+      const rawPath = (urlMatch[4] || '/**').split('?')[0] || '/**'
+      const methodMatch = /(?:-X|--request)\s+['"]?(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)['"]?/i.exec(trimmed)
+      const method = methodMatch
+        ? methodMatch[1].toUpperCase()
+        : /\s(?:-d|--data|--data-raw|--data-binary)\s/.test(trimmed)
+          ? 'POST'
+          : 'GET'
+      l7Suggestion = {
+        ruleName: `${host.replace(/[^a-z0-9]+/g, '_')}_l7`,
+        host,
+        port,
+        action: 'allow',
+        method,
+        path: rawPath.endsWith('*') ? rawPath : `${rawPath.replace(/\/$/, '') || ''}/**`,
+        binary: '*',
+        triggerCommand: trimmed,
+      }
+      const matchedEp = (report.endpoints || []).find(ep => ep.host.toLowerCase() === host)
+      sandboxChecks.push(
+        matchedEp
+          ? {
+              layer: 'L7 Egress Proxy',
+              status: 'pass',
+              detail: `Host ${host}:${matchedEp.port} matched (${matchedEp.source}).`,
+            }
+          : {
+              layer: 'L7 Egress Proxy',
+              status: 'block',
+              detail: `Host ${host}:${port} has no L7 allow rule — proxy will prompt or block.`,
+            }
+      )
+    } else if (/^gh\s+/.test(trimmed)) {
+      l7Suggestion = {
+        ruleName: 'github_l7',
+        host: 'api.github.com',
+        port: 443,
+        action: 'allow',
+        method: /gh\s+(?:pr|issue)\s+(?:create|edit|comment|merge|close)/i.test(trimmed) ? 'POST' : 'GET',
+        path: '/repos/**',
+        binary: '/usr/bin/gh',
+        triggerCommand: trimmed,
+      }
+    } else if (/^(?:npm|npx|bun|pnpm)\s+/.test(trimmed)) {
+      l7Suggestion = {
+        ruleName: 'npm_registry_l7',
+        host: 'registry.npmjs.org',
+        port: 443,
+        action: 'allow',
+        method: 'GET',
+        path: '/**',
+        binary: '*',
+        triggerCommand: trimmed,
+      }
+    }
+
+    return { command: trimmed, verdict, summary, matchedRules, sandboxChecks, l7Suggestion }
+  }
+
+  function addL7Policy(req, { openshellBin, env, activeSandboxes = [], homeDir = getHomeDir() }) {
+    const host = String(req.host || '').trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '')
+    if (!host || !/^[a-zA-Z0-9.-]+$/.test(host)) {
+      return { ok: false, scope: req.scope, message: `Invalid hostname '${req.host}'.` }
+    }
+    const port = Number(req.port || 443)
+    const action = req.action === 'deny' ? 'deny' : 'allow'
+    const method = String(req.method || 'GET').trim().toUpperCase() || 'GET'
+    const rawPath = String(req.path || '/**').trim()
+    const urlPath = rawPath.startsWith('/') ? rawPath : `/${rawPath}`
+    const binary = String(req.binary || '*').trim() || '*'
+    const effectiveBinaries = binary === '*' ? DEFAULT_L7_WILDCARD_BINARIES : [binary]
+    const ruleName =
+      String(req.ruleName || `${host.replace(/[^a-zA-Z0-9]+/g, '_')}_l7`)
+        .trim()
+        .replace(/[^a-zA-Z0-9_-]/g, '_') || 'custom_l7'
+    const normWs = normalizeWorktreePath(req.workspacePath || process.cwd())
+
+    let targetFile
+    if (req.scope === 'workspace' || req.scope === 'global') {
+      targetFile =
+        req.scope === 'workspace'
+          ? path.join(normWs, '.agents', 'policies', 'l7-custom.json')
+          : path.join(getOrcaPolicyDir(homeDir), config.primaryPolicyJson)
+      persistL7PolicyToJsonFile({
+        targetFile,
+        ruleName,
+        host,
+        port,
+        action,
+        method,
+        urlPath,
+        effectiveBinaries,
+        triggerCommand: req.triggerCommand,
+      })
+      state.removeSessionEgressRule({ workspacePath: normWs, host, port }, homeDir)
+    }
+
+    const targetSandboxes = req.sandboxName
+      ? [req.sandboxName]
+      : activeSandboxes.filter(s => String(s.phase || '').toLowerCase() === 'ready').map(s => s.name)
+    const binFlags = effectiveBinaries.flatMap(b => ['--binary', b])
+    const appliedSandboxes = []
+    const liveErrors = []
+
+    for (const sbName of targetSandboxes) {
+      try {
+        execFileSync(
+          openshellBin || 'openshell',
+          ['policy', 'update', sbName, '--rule-name', ruleName, ...binFlags, '--add-endpoint', `${host}:${port}:read-write:rest:enforce`],
+          { encoding: 'utf8', timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'], env }
+        )
+        execFileSync(
+          openshellBin || 'openshell',
+          ['policy', 'update', sbName, '--rule-name', ruleName, ...binFlags, action === 'allow' ? '--add-allow' : '--add-deny', `${host}:${port}:${method}:${urlPath}`],
+          { encoding: 'utf8', timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'], env }
+        )
+        appliedSandboxes.push(sbName)
+      } catch (err) {
+        liveErrors.push(`${sbName}: ${err?.stderr?.toString()?.trim() || err?.message || String(err)}`)
+      }
+    }
+
+    if (req.scope === 'session' && targetSandboxes.length > 0 && appliedSandboxes.length === 0 && liveErrors.length > 0) {
+      return { ok: false, scope: 'session', message: `Failed to update live sandbox policy: ${liveErrors.join('; ')}` }
+    }
+
+    if (req.scope === 'session') {
+      state.recordSessionEgressRule(
+        {
+          sandboxName: appliedSandboxes[0] || req.sandboxName || undefined,
+          workspacePath: normWs,
+          agent: config.agent,
+          ruleName,
+          host,
+          port,
+          action,
+          method,
+          path: urlPath,
+          binary,
+          ...(req.triggerCommand?.trim() ? { triggerCommand: req.triggerCommand.trim() } : {}),
+        },
+        homeDir
+      )
+    }
+
+    const parts = [
+      req.scope === 'session'
+        ? `Added temporary L7 ${action.toUpperCase()} (${method} https://${host}:${port}${urlPath})`
+        : `Saved L7 ${action.toUpperCase()} (${method} https://${host}:${port}${urlPath}) to ${targetFile}`,
+    ]
+    if (appliedSandboxes.length > 0) parts.push(`Live on: ${appliedSandboxes.join(', ')}`)
+    return { ok: true, scope: req.scope, targetFile, appliedSandboxes, message: parts.join(' — ') }
+  }
+
+  return {
+    config,
+    DEFAULT_L7_WILDCARD_BINARIES,
+    parseOpenShellPolicyFile,
+    parsePermissionYaml,
+    collectPolicyInspection,
+    evaluateCommandPolicy,
+    detectBlockedEgress,
+    persistL7PolicyToJsonFile,
+    addL7Policy,
+    mergePolicyFiles,
+  }
+}
+
+const defaultPolicy = createPolicy(AGENT_CONFIG)
+
+export const {
+  collectPolicyInspection,
+  evaluateCommandPolicy,
+  addL7Policy,
+} = defaultPolicy

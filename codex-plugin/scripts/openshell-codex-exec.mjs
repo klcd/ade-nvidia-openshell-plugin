@@ -1,14 +1,15 @@
 #!/usr/bin/env node
+// Generated from plugin-core/ by scripts/build-plugins.ts — do not edit directly
 import { execFileSync } from 'node:child_process'
-import { addL7Policy } from './lib/policy.mjs'
-import {
-  execCommandInSandbox,
-  getAugmentedEnv,
-  resolveBinary,
-} from './lib/sandbox.mjs'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { AGENT_CONFIG, normalizeAgentConfig } from './lib/agent-config.mjs'
+import { createPolicy } from './lib/policy.mjs'
+import { createSandbox } from './lib/sandbox.mjs'
 import { getHomeDir } from './lib/state.mjs'
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   let cwd = process.cwd()
   let cmd = ''
   for (let i = 0; i < argv.length; i++) {
@@ -24,7 +25,7 @@ function parseArgs(argv) {
   return { cwd, cmd }
 }
 
-function promptL7Approval(blocked, sandboxName) {
+export function promptL7Approval(blocked, sandboxName) {
   const auto = process.env.ORCA_OPENSHELL_AUTO_APPROVE_SCOPE
   if (auto && ['session', 'workspace', 'global', 'deny'].includes(auto)) {
     return auto
@@ -61,18 +62,21 @@ function promptL7Approval(blocked, sandboxName) {
   }
 }
 
-async function main() {
-  const { cwd, cmd } = parseArgs(process.argv.slice(2))
+export async function runEgressExec(rawConfig = AGENT_CONFIG, argv = process.argv.slice(2)) {
+  const config = normalizeAgentConfig(rawConfig)
+  const policy = createPolicy(config)
+  const sandbox = createSandbox(config)
+  const { cwd, cmd } = parseArgs(argv)
   if (!cmd.trim()) {
-    process.stderr.write('No command provided to openshell-codex-exec.\n')
+    process.stderr.write(`No command provided to ${config.execScriptName}.\n`)
     process.exit(1)
   }
 
   const homeDir = getHomeDir()
-  const env = getAugmentedEnv(homeDir)
-  const openshellBin = resolveBinary('openshell', homeDir)
+  const env = sandbox.getAugmentedEnv(homeDir)
+  const openshellBin = sandbox.resolveBinary('openshell', homeDir)
 
-  let res = await execCommandInSandbox({ command: cmd, cwd, homeDir })
+  let res = await sandbox.execCommandInSandbox({ command: cmd, cwd, homeDir })
   let retries = 0
 
   while (res.blockedEgress && retries < 2) {
@@ -98,7 +102,7 @@ async function main() {
       process.exit(res.exitCode !== 0 ? res.exitCode : 1)
     }
 
-    const addRes = addL7Policy(
+    const addRes = policy.addL7Policy(
       {
         scope: choice,
         host: blocked.host,
@@ -126,7 +130,7 @@ async function main() {
       process.exit(res.exitCode !== 0 ? res.exitCode : 1)
     }
 
-    res = await execCommandInSandbox({ command: cmd, cwd, homeDir })
+    res = await sandbox.execCommandInSandbox({ command: cmd, cwd, homeDir })
     retries++
   }
 
@@ -135,7 +139,19 @@ async function main() {
   process.exit(res.exitCode ?? 0)
 }
 
-main().catch(err => {
-  process.stderr.write(`${err?.message || String(err)}\n`)
-  process.exit(1)
-})
+function isExecutedDirectly() {
+  if (!process.argv[1]) return false
+  const selfPath = fileURLToPath(import.meta.url)
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(selfPath)
+  } catch {
+    return path.resolve(process.argv[1]) === selfPath
+  }
+}
+
+if (isExecutedDirectly()) {
+  runEgressExec(AGENT_CONFIG).catch(err => {
+    process.stderr.write(`${err?.message || String(err)}\n`)
+    process.exit(1)
+  })
+}

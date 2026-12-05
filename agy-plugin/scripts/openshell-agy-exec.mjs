@@ -1,30 +1,31 @@
 #!/usr/bin/env node
+// Generated from plugin-core/ by scripts/build-plugins.ts — do not edit directly
 import { execFileSync } from 'node:child_process'
-import { addL7Policy } from './lib/policy.mjs'
-import {
-  execCommandInSandbox,
-  getAugmentedEnv,
-  resolveBinary,
-} from './lib/sandbox.mjs'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { AGENT_CONFIG, normalizeAgentConfig } from './lib/agent-config.mjs'
+import { createPolicy } from './lib/policy.mjs'
+import { createSandbox } from './lib/sandbox.mjs'
 import { getHomeDir } from './lib/state.mjs'
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   let cwd = process.cwd()
   let cmd = ''
   for (let i = 0; i < argv.length; i++) {
-    const a = argv[i]
-    if (a === '--cwd' && argv[i + 1]) {
+    const arg = argv[i]
+    if (arg === '--cwd' && argv[i + 1]) {
       cwd = argv[++i]
-    } else if (a === '--cmd-b64' && argv[i + 1]) {
+    } else if (arg === '--cmd-b64' && argv[i + 1]) {
       cmd = Buffer.from(argv[++i], 'base64').toString('utf8')
-    } else if (a === '--cmd' && argv[i + 1]) {
+    } else if (arg === '--cmd' && argv[i + 1]) {
       cmd = argv[++i]
     }
   }
   return { cwd, cmd }
 }
 
-function promptL7Approval(blocked, sandboxName) {
+export function promptL7Approval(blocked, sandboxName) {
   const auto = process.env.ORCA_OPENSHELL_AUTO_APPROVE_SCOPE
   if (auto && ['session', 'workspace', 'global', 'deny'].includes(auto)) {
     return auto
@@ -39,12 +40,12 @@ function promptL7Approval(blocked, sandboxName) {
   const promptText =
     `OpenShell blocked outbound network egress in sandbox ${sandboxName}:\\n\\n` +
     `  ${blocked.method} https://${blocked.host}:${blocked.port}${blocked.path}\\n\\n` +
-    `Select how to handle this L7 rule:`
+    'Select how to handle this L7 rule:'
   const script = [
     `set opts to {${JSON.stringify(optSession)}, ${JSON.stringify(optWorkspace)}, ${JSON.stringify(optGlobal)}, ${JSON.stringify(optDeny)}}`,
     `set choice to choose from list opts with title "OpenShell L7 Network Policy" with prompt "${promptText}" default items {${JSON.stringify(optSession)}} OK button name "Apply Rule" cancel button name "Keep Blocked"`,
-    `if choice is false then return "deny"`,
-    `return item 1 of choice`,
+    'if choice is false then return "deny"',
+    'return item 1 of choice',
   ].join('\n')
   try {
     const out = execFileSync('osascript', ['-e', script], {
@@ -61,18 +62,21 @@ function promptL7Approval(blocked, sandboxName) {
   }
 }
 
-async function main() {
-  const { cwd, cmd } = parseArgs(process.argv.slice(2))
+export async function runEgressExec(rawConfig = AGENT_CONFIG, argv = process.argv.slice(2)) {
+  const config = normalizeAgentConfig(rawConfig)
+  const policy = createPolicy(config)
+  const sandbox = createSandbox(config)
+  const { cwd, cmd } = parseArgs(argv)
   if (!cmd.trim()) {
-    process.stderr.write('No command provided to openshell-agy-exec.\n')
+    process.stderr.write(`No command provided to ${config.execScriptName}.\n`)
     process.exit(1)
   }
 
   const homeDir = getHomeDir()
-  const env = getAugmentedEnv(homeDir)
-  const openshellBin = resolveBinary('openshell', homeDir)
+  const env = sandbox.getAugmentedEnv(homeDir)
+  const openshellBin = sandbox.resolveBinary('openshell', homeDir)
 
-  let res = await execCommandInSandbox({ command: cmd, cwd, homeDir })
+  let res = await sandbox.execCommandInSandbox({ command: cmd, cwd, homeDir })
   let retries = 0
 
   while (res.blockedEgress && retries < 2) {
@@ -98,7 +102,7 @@ async function main() {
       process.exit(res.exitCode !== 0 ? res.exitCode : 1)
     }
 
-    addL7Policy(
+    const addRes = policy.addL7Policy(
       {
         scope: choice,
         host: blocked.host,
@@ -119,7 +123,14 @@ async function main() {
       }
     )
 
-    res = await execCommandInSandbox({ command: cmd, cwd, homeDir })
+    if (!addRes.ok) {
+      if (res.stdout) process.stdout.write(res.stdout)
+      if (res.stderr) process.stderr.write(res.stderr)
+      process.stderr.write(`\n[OpenShell L7 Policy Error] ${addRes.message}\n`)
+      process.exit(res.exitCode !== 0 ? res.exitCode : 1)
+    }
+
+    res = await sandbox.execCommandInSandbox({ command: cmd, cwd, homeDir })
     retries++
   }
 
@@ -128,7 +139,19 @@ async function main() {
   process.exit(res.exitCode ?? 0)
 }
 
-main().catch(err => {
-  process.stderr.write(`${err?.message || String(err)}\n`)
-  process.exit(1)
-})
+function isExecutedDirectly() {
+  if (!process.argv[1]) return false
+  const selfPath = fileURLToPath(import.meta.url)
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(selfPath)
+  } catch {
+    return path.resolve(process.argv[1]) === selfPath
+  }
+}
+
+if (isExecutedDirectly()) {
+  runEgressExec(AGENT_CONFIG).catch(err => {
+    process.stderr.write(`${err?.message || String(err)}\n`)
+    process.exit(1)
+  })
+}

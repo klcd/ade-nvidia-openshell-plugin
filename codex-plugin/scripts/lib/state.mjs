@@ -1,7 +1,9 @@
+// Generated from plugin-core/ by scripts/build-plugins.ts — do not edit directly
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { AGENT_CONFIG, normalizeAgentConfig } from './agent-config.mjs'
 
 export const DEFAULT_SANDBOX_ENABLED = false
 export const DEFAULT_SANDBOX_IDLE_TIMEOUT_SEC = 300
@@ -94,6 +96,7 @@ function isLockStale(lockDir, staleMs) {
   }
 }
 
+/** Execute `fn` under a `<targetFilePath>.lock` directory lock compatible with Orca. */
 export function withStateLock(targetFilePath, fn, timeoutMs = 4000, staleMs = 30000) {
   const parentDir = path.dirname(targetFilePath)
   fs.mkdirSync(parentDir, { recursive: true })
@@ -138,6 +141,7 @@ export function withStateLock(targetFilePath, fn, timeoutMs = 4000, staleMs = 30
   }
 }
 
+/** Write JSON atomically using a temporary file and renameSync. */
 export function writeJsonAtomic(filePath, data) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true })
   const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`
@@ -154,6 +158,7 @@ function resolveEnvDefaultEnabled() {
   return undefined
 }
 
+/** Resolve git toplevel and main worktree root for a directory when present. */
 export function resolveGitWorkspaceInfo(cwd) {
   const start = normalizeWorktreePath(cwd || process.cwd())
   if (!start || !fs.existsSync(start)) {
@@ -203,33 +208,116 @@ function resolveIdleTimeoutSeconds(data, workspacePath) {
   return DEFAULT_SANDBOX_IDLE_TIMEOUT_SEC
 }
 
-export function getSandboxMode(options = {}) {
-  const homeDir = options.homeDir || getHomeDir()
-  const filePath = getSandboxModeFilePath(homeDir)
-  const fallbackDefault =
-    resolveEnvDefaultEnabled() ??
-    (typeof options.fallbackDefault === 'boolean' ? options.fallbackDefault : DEFAULT_SANDBOX_ENABLED)
-  const data = readJsonSafe(filePath, {})
+/** Create parameterized state helpers bound to an agent config. */
+export function createState(rawConfig = AGENT_CONFIG) {
+  const config = normalizeAgentConfig(rawConfig)
+  const defaultSandboxEnabled =
+    typeof config.defaultSandboxEnabled === 'boolean' ? config.defaultSandboxEnabled : DEFAULT_SANDBOX_ENABLED
 
-  const defaultEnabled =
-    resolveEnvDefaultEnabled() ??
-    (typeof data.defaultEnabled === 'boolean'
-      ? data.defaultEnabled
-      : typeof data.enabled === 'boolean'
-        ? data.enabled
-        : fallbackDefault)
+  function getSandboxMode(options = {}) {
+    const homeDir = options.homeDir || getHomeDir()
+    const filePath = getSandboxModeFilePath(homeDir)
+    const fallbackDefault =
+      resolveEnvDefaultEnabled() ??
+      (typeof options.fallbackDefault === 'boolean' ? options.fallbackDefault : defaultSandboxEnabled)
+    const data = readJsonSafe(filePath, {})
 
-  const idleTimeoutSeconds = resolveIdleTimeoutSeconds(data, options.workspacePath)
-  const worktrees = data.worktrees && typeof data.worktrees === 'object' ? data.worktrees : {}
-  const worktreeMap = new Map()
-  for (const [k, v] of Object.entries(worktrees)) {
-    if (v && typeof v === 'object') {
-      worktreeMap.set(normalizeWorktreePath(k), v)
+    const defaultEnabled =
+      resolveEnvDefaultEnabled() ??
+      (typeof data.defaultEnabled === 'boolean'
+        ? data.defaultEnabled
+        : typeof data.enabled === 'boolean'
+          ? data.enabled
+          : fallbackDefault)
+
+    const idleTimeoutSeconds = resolveIdleTimeoutSeconds(data, options.workspacePath)
+    const worktrees = data.worktrees && typeof data.worktrees === 'object' ? data.worktrees : {}
+    const worktreeMap = new Map()
+    for (const [k, v] of Object.entries(worktrees)) {
+      if (v && typeof v === 'object') {
+        worktreeMap.set(normalizeWorktreePath(k), v)
+      }
     }
-  }
 
-  const startPath = normalizeWorktreePath(options.workspacePath)
-  if (!startPath) {
+    const startPath = normalizeWorktreePath(options.workspacePath)
+    if (!startPath) {
+      return {
+        enabled: defaultEnabled,
+        inheritedFrom: null,
+        updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : null,
+        defaultEnabled,
+        idleTimeoutSeconds,
+      }
+    }
+
+    const exact = worktreeMap.get(startPath)
+    if (exact && typeof exact.enabled === 'boolean') {
+      return {
+        enabled: exact.enabled,
+        inheritedFrom: null,
+        updatedAt: typeof exact.updatedAt === 'string' ? exact.updatedAt : null,
+        defaultEnabled,
+        idleTimeoutSeconds,
+      }
+    }
+
+    // Walk parentPaths chain if configured
+    const parentPaths = data.parentPaths && typeof data.parentPaths === 'object' ? data.parentPaths : {}
+    let cursor = startPath
+    const visited = new Set([startPath])
+    for (let i = 0; i < 16; i++) {
+      const parentRaw = parentPaths[cursor]
+      if (!parentRaw) break
+      const parent = normalizeWorktreePath(parentRaw)
+      if (!parent || visited.has(parent)) break
+      visited.add(parent)
+      const entry = worktreeMap.get(parent)
+      if (entry && typeof entry.enabled === 'boolean') {
+        return {
+          enabled: entry.enabled,
+          inheritedFrom: parent,
+          updatedAt: typeof entry.updatedAt === 'string' ? entry.updatedAt : null,
+          defaultEnabled,
+          idleTimeoutSeconds,
+        }
+      }
+      cursor = parent
+    }
+
+    // Fallback to git main worktree root
+    const gitInfo = resolveGitWorkspaceInfo(startPath)
+    if (gitInfo.mainWorktreeRoot && worktreeMap.has(gitInfo.mainWorktreeRoot)) {
+      const mainEntry = worktreeMap.get(gitInfo.mainWorktreeRoot)
+      if (typeof mainEntry?.enabled === 'boolean') {
+        return {
+          enabled: mainEntry.enabled,
+          inheritedFrom: gitInfo.mainWorktreeRoot,
+          updatedAt: typeof mainEntry.updatedAt === 'string' ? mainEntry.updatedAt : null,
+          defaultEnabled,
+          idleTimeoutSeconds,
+        }
+      }
+    }
+
+    // Check if startPath is a subdirectory of a configured worktree
+    let bestPrefix = ''
+    let bestEntry = null
+    for (const [wtPath, entry] of worktreeMap.entries()) {
+      if (startPath.startsWith(`${wtPath}${path.sep}`) && wtPath.length > bestPrefix.length) {
+        bestPrefix = wtPath
+        bestEntry = entry
+      }
+    }
+    if (bestEntry && typeof bestEntry.enabled === 'boolean') {
+      return {
+        enabled: bestEntry.enabled,
+        inheritedFrom: bestPrefix,
+        updatedAt: typeof bestEntry.updatedAt === 'string' ? bestEntry.updatedAt : null,
+        defaultEnabled,
+        idleTimeoutSeconds,
+      }
+    }
+
     return {
       enabled: defaultEnabled,
       inheritedFrom: null,
@@ -239,219 +327,188 @@ export function getSandboxMode(options = {}) {
     }
   }
 
-  const exact = worktreeMap.get(startPath)
-  if (exact && typeof exact.enabled === 'boolean') {
-    return {
-      enabled: exact.enabled,
-      inheritedFrom: null,
-      updatedAt: typeof exact.updatedAt === 'string' ? exact.updatedAt : null,
-      defaultEnabled,
-      idleTimeoutSeconds,
-    }
-  }
+  function setSandboxMode(enabled, options = {}) {
+    const homeDir = options.homeDir || getHomeDir()
+    const filePath = getSandboxModeFilePath(homeDir)
+    const normPath = normalizeWorktreePath(options.workspacePath)
+    const now = new Date().toISOString()
 
-  const parentPaths = data.parentPaths && typeof data.parentPaths === 'object' ? data.parentPaths : {}
-  let cursor = startPath
-  const visited = new Set([startPath])
-  for (let i = 0; i < 16; i++) {
-    const parentRaw = parentPaths[cursor]
-    if (!parentRaw) break
-    const parent = normalizeWorktreePath(parentRaw)
-    if (!parent || visited.has(parent)) break
-    visited.add(parent)
-    const entry = worktreeMap.get(parent)
-    if (entry && typeof entry.enabled === 'boolean') {
-      return {
-        enabled: entry.enabled,
-        inheritedFrom: parent,
-        updatedAt: typeof entry.updatedAt === 'string' ? entry.updatedAt : null,
-        defaultEnabled,
-        idleTimeoutSeconds,
+    return withStateLock(filePath, () => {
+      const existing = readJsonSafe(filePath, {})
+      const worktrees = { ...(existing.worktrees || {}) }
+      if (normPath) {
+        worktrees[normPath] = {
+          ...(worktrees[normPath] || {}),
+          enabled: Boolean(enabled),
+          updatedAt: now,
+        }
       }
-    }
-    cursor = parent
+      writeJsonAtomic(filePath, {
+        ...existing,
+        enabled: Boolean(enabled),
+        updatedAt: now,
+        worktrees,
+      })
+      return { enabled: Boolean(enabled), updatedAt: now, workspacePath: normPath }
+    })
   }
 
-  const gitInfo = resolveGitWorkspaceInfo(startPath)
-  if (gitInfo.mainWorktreeRoot && worktreeMap.has(gitInfo.mainWorktreeRoot)) {
-    const mainEntry = worktreeMap.get(gitInfo.mainWorktreeRoot)
-    if (typeof mainEntry?.enabled === 'boolean') {
-      return {
-        enabled: mainEntry.enabled,
-        inheritedFrom: gitInfo.mainWorktreeRoot,
-        updatedAt: typeof mainEntry.updatedAt === 'string' ? mainEntry.updatedAt : null,
-        defaultEnabled,
-        idleTimeoutSeconds,
+  function setDefaultSandboxEnabled(enabled, homeDir = getHomeDir()) {
+    const filePath = getSandboxModeFilePath(homeDir)
+    const now = new Date().toISOString()
+    return withStateLock(filePath, () => {
+      const existing = readJsonSafe(filePath, {})
+      writeJsonAtomic(filePath, {
+        ...existing,
+        defaultEnabled: Boolean(enabled),
+        updatedAt: now,
+      })
+      return Boolean(enabled)
+    })
+  }
+
+  function setSandboxIdleTimeoutSeconds(seconds, options = {}) {
+    const homeDir = options.homeDir || getHomeDir()
+    const filePath = getSandboxModeFilePath(homeDir)
+    const cleanSec = Math.max(0, Math.round(Number(seconds) || 0))
+    const normPath = normalizeWorktreePath(options.workspacePath)
+    const now = new Date().toISOString()
+
+    return withStateLock(filePath, () => {
+      const existing = readJsonSafe(filePath, {})
+      const idleTimeouts = { ...(existing.idleTimeouts || {}) }
+      if (normPath) {
+        idleTimeouts[normPath] = cleanSec
       }
-    }
+      writeJsonAtomic(filePath, {
+        ...existing,
+        ...(normPath ? {} : { idleTimeoutSeconds: cleanSec }),
+        idleTimeouts,
+        updatedAt: now,
+      })
+      return cleanSec
+    })
   }
 
-  let bestPrefix = ''
-  let bestEntry = null
-  for (const [wtPath, entry] of worktreeMap.entries()) {
-    if (startPath.startsWith(`${wtPath}${path.sep}`) && wtPath.length > bestPrefix.length) {
-      bestPrefix = wtPath
-      bestEntry = entry
-    }
+  function readSandboxRegistryMap(homeDir = getHomeDir()) {
+    const data = readJsonSafe(getRegistryFilePath(homeDir), {})
+    return data && typeof data === 'object' ? data : {}
   }
-  if (bestEntry && typeof bestEntry.enabled === 'boolean') {
-    return {
-      enabled: bestEntry.enabled,
-      inheritedFrom: bestPrefix,
-      updatedAt: typeof bestEntry.updatedAt === 'string' ? bestEntry.updatedAt : null,
-      defaultEnabled,
-      idleTimeoutSeconds,
-    }
+
+  function upsertSandboxRegistryEntry(entry, homeDir = getHomeDir()) {
+    const filePath = getRegistryFilePath(homeDir)
+    if (!entry?.sandboxName) return
+    withStateLock(filePath, () => {
+      const current = readJsonSafe(filePath, {})
+      current[entry.sandboxName] = {
+        ...entry,
+        updatedAt: new Date().toISOString(),
+      }
+      writeJsonAtomic(filePath, current)
+    })
+  }
+
+  function pruneSandboxRegistryEntry(sandboxName, homeDir = getHomeDir()) {
+    const filePath = getRegistryFilePath(homeDir)
+    if (!sandboxName || !fs.existsSync(filePath)) return
+    withStateLock(filePath, () => {
+      const current = readJsonSafe(filePath, {})
+      if (sandboxName in current) {
+        delete current[sandboxName]
+        writeJsonAtomic(filePath, current)
+      }
+    })
+  }
+
+  function readSessionEgressEntries(homeDir = getHomeDir()) {
+    const parsed = readJsonSafe(getSessionEgressFilePath(homeDir), { entries: [] })
+    return Array.isArray(parsed?.entries) ? parsed.entries : []
+  }
+
+  function recordSessionEgressRule(entry, homeDir = getHomeDir()) {
+    const filePath = getSessionEgressFilePath(homeDir)
+    const normWs = normalizeWorktreePath(entry.workspacePath)
+    withStateLock(filePath, () => {
+      const parsed = readJsonSafe(filePath, { entries: [] })
+      const entries = Array.isArray(parsed?.entries) ? parsed.entries : []
+      const keyMatch = (item) =>
+        normalizeWorktreePath(item.workspacePath) === normWs &&
+        String(item.host || '').toLowerCase() === String(entry.host || '').toLowerCase() &&
+        Number(item.port || 443) === Number(entry.port || 443) &&
+        String(item.method || 'GET').toUpperCase() === String(entry.method || 'GET').toUpperCase() &&
+        String(item.path || '/**') === String(entry.path || '/**') &&
+        (item.sandboxName || '') === (entry.sandboxName || '')
+      const filtered = entries.filter(item => !keyMatch(item))
+      filtered.push({
+        ...entry,
+        workspacePath: normWs,
+        createdAt: entry.createdAt || new Date().toISOString(),
+      })
+      writeJsonAtomic(filePath, { entries: filtered })
+    })
+  }
+
+  function removeSessionEgressRule(filter, homeDir = getHomeDir()) {
+    const filePath = getSessionEgressFilePath(homeDir)
+    if (!fs.existsSync(filePath)) return false
+    const normWs = normalizeWorktreePath(filter.workspacePath)
+    return withStateLock(filePath, () => {
+      const parsed = readJsonSafe(filePath, { entries: [] })
+      const entries = Array.isArray(parsed?.entries) ? parsed.entries : []
+      const nextEntries = entries.filter(item => {
+        const sameHost = String(item.host || '').toLowerCase() === String(filter.host || '').toLowerCase()
+        const samePort = filter.port === undefined || Number(item.port || 443) === Number(filter.port)
+        const sameWs = !normWs || normalizeWorktreePath(item.workspacePath) === normWs
+        const sameSb = !filter.sandboxName || !item.sandboxName || item.sandboxName === filter.sandboxName
+        return !(sameHost && samePort && sameWs && sameSb)
+      })
+      if (nextEntries.length !== entries.length) {
+        writeJsonAtomic(filePath, { entries: nextEntries })
+        return true
+      }
+      return false
+    })
   }
 
   return {
-    enabled: defaultEnabled,
-    inheritedFrom: null,
-    updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : null,
-    defaultEnabled,
-    idleTimeoutSeconds,
+    config,
+    DEFAULT_SANDBOX_ENABLED,
+    DEFAULT_SANDBOX_IDLE_TIMEOUT_SEC,
+    getHomeDir,
+    getConfigDir,
+    getSandboxModeFilePath,
+    getRegistryFilePath,
+    getSessionEgressFilePath,
+    getOrcaPolicyDir,
+    normalizeWorktreePath,
+    readJsonSafe,
+    withStateLock,
+    writeJsonAtomic,
+    resolveGitWorkspaceInfo,
+    getSandboxMode,
+    setSandboxMode,
+    setDefaultSandboxEnabled,
+    setSandboxIdleTimeoutSeconds,
+    readSandboxRegistryMap,
+    upsertSandboxRegistryEntry,
+    pruneSandboxRegistryEntry,
+    readSessionEgressEntries,
+    recordSessionEgressRule,
+    removeSessionEgressRule,
   }
 }
 
-export function setSandboxMode(enabled, options = {}) {
-  const homeDir = options.homeDir || getHomeDir()
-  const filePath = getSandboxModeFilePath(homeDir)
-  const normPath = normalizeWorktreePath(options.workspacePath)
-  const now = new Date().toISOString()
+const defaultState = createState(AGENT_CONFIG)
 
-  return withStateLock(filePath, () => {
-    const existing = readJsonSafe(filePath, {})
-    const worktrees = { ...(existing.worktrees || {}) }
-    if (normPath) {
-      worktrees[normPath] = {
-        ...(worktrees[normPath] || {}),
-        enabled: Boolean(enabled),
-        updatedAt: now,
-      }
-    }
-    writeJsonAtomic(filePath, {
-      ...existing,
-      enabled: Boolean(enabled),
-      updatedAt: now,
-      worktrees,
-    })
-    return { enabled: Boolean(enabled), updatedAt: now, workspacePath: normPath }
-  })
-}
-
-export function setDefaultSandboxEnabled(enabled, homeDir = getHomeDir()) {
-  const filePath = getSandboxModeFilePath(homeDir)
-  const now = new Date().toISOString()
-  return withStateLock(filePath, () => {
-    const existing = readJsonSafe(filePath, {})
-    writeJsonAtomic(filePath, {
-      ...existing,
-      defaultEnabled: Boolean(enabled),
-      updatedAt: now,
-    })
-    return Boolean(enabled)
-  })
-}
-
-export function setSandboxIdleTimeoutSeconds(seconds, options = {}) {
-  const homeDir = options.homeDir || getHomeDir()
-  const filePath = getSandboxModeFilePath(homeDir)
-  const cleanSec = Math.max(0, Math.round(Number(seconds) || 0))
-  const normPath = normalizeWorktreePath(options.workspacePath)
-  const now = new Date().toISOString()
-
-  return withStateLock(filePath, () => {
-    const existing = readJsonSafe(filePath, {})
-    const idleTimeouts = { ...(existing.idleTimeouts || {}) }
-    if (normPath) {
-      idleTimeouts[normPath] = cleanSec
-    }
-    writeJsonAtomic(filePath, {
-      ...existing,
-      ...(normPath ? {} : { idleTimeoutSeconds: cleanSec }),
-      idleTimeouts,
-      updatedAt: now,
-    })
-    return cleanSec
-  })
-}
-
-export function readSandboxRegistryMap(homeDir = getHomeDir()) {
-  const data = readJsonSafe(getRegistryFilePath(homeDir), {})
-  return data && typeof data === 'object' ? data : {}
-}
-
-export function upsertSandboxRegistryEntry(entry, homeDir = getHomeDir()) {
-  const filePath = getRegistryFilePath(homeDir)
-  if (!entry?.sandboxName) return
-  withStateLock(filePath, () => {
-    const current = readJsonSafe(filePath, {})
-    current[entry.sandboxName] = {
-      ...entry,
-      updatedAt: new Date().toISOString(),
-    }
-    writeJsonAtomic(filePath, current)
-  })
-}
-
-export function pruneSandboxRegistryEntry(sandboxName, homeDir = getHomeDir()) {
-  const filePath = getRegistryFilePath(homeDir)
-  if (!sandboxName || !fs.existsSync(filePath)) return
-  withStateLock(filePath, () => {
-    const current = readJsonSafe(filePath, {})
-    if (sandboxName in current) {
-      delete current[sandboxName]
-      writeJsonAtomic(filePath, current)
-    }
-  })
-}
-
-export function readSessionEgressEntries(homeDir = getHomeDir()) {
-  const parsed = readJsonSafe(getSessionEgressFilePath(homeDir), { entries: [] })
-  return Array.isArray(parsed?.entries) ? parsed.entries : []
-}
-
-export function recordSessionEgressRule(entry, homeDir = getHomeDir()) {
-  const filePath = getSessionEgressFilePath(homeDir)
-  const normWs = normalizeWorktreePath(entry.workspacePath)
-  withStateLock(filePath, () => {
-    const parsed = readJsonSafe(filePath, { entries: [] })
-    const entries = Array.isArray(parsed?.entries) ? parsed.entries : []
-    const keyMatch = (item) =>
-      normalizeWorktreePath(item.workspacePath) === normWs &&
-      String(item.host || '').toLowerCase() === String(entry.host || '').toLowerCase() &&
-      Number(item.port || 443) === Number(entry.port || 443) &&
-      String(item.method || 'GET').toUpperCase() === String(entry.method || 'GET').toUpperCase() &&
-      String(item.path || '/**') === String(entry.path || '/**') &&
-      (item.sandboxName || '') === (entry.sandboxName || '')
-    const filtered = entries.filter(item => !keyMatch(item))
-    filtered.push({
-      ...entry,
-      workspacePath: normWs,
-      createdAt: entry.createdAt || new Date().toISOString(),
-    })
-    writeJsonAtomic(filePath, { entries: filtered })
-  })
-}
-
-export function removeSessionEgressRule(filter, homeDir = getHomeDir()) {
-  const filePath = getSessionEgressFilePath(homeDir)
-  if (!fs.existsSync(filePath)) return false
-  const normWs = normalizeWorktreePath(filter.workspacePath)
-  return withStateLock(filePath, () => {
-    const parsed = readJsonSafe(filePath, { entries: [] })
-    const entries = Array.isArray(parsed?.entries) ? parsed.entries : []
-    const nextEntries = entries.filter(item => {
-      const sameHost = String(item.host || '').toLowerCase() === String(filter.host || '').toLowerCase()
-      const samePort = filter.port === undefined || Number(item.port || 443) === Number(filter.port)
-      const sameWs = !normWs || normalizeWorktreePath(item.workspacePath) === normWs
-      const sameSb = !filter.sandboxName || !item.sandboxName || item.sandboxName === filter.sandboxName
-      return !(sameHost && samePort && sameWs && sameSb)
-    })
-    if (nextEntries.length !== entries.length) {
-      writeJsonAtomic(filePath, { entries: nextEntries })
-      return true
-    }
-    return false
-  })
-}
+export const {
+  getSandboxMode,
+  setSandboxMode,
+  setDefaultSandboxEnabled,
+  setSandboxIdleTimeoutSeconds,
+  readSandboxRegistryMap,
+  upsertSandboxRegistryEntry,
+  pruneSandboxRegistryEntry,
+  readSessionEgressEntries,
+  recordSessionEgressRule,
+  removeSessionEgressRule,
+} = defaultState
