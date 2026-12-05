@@ -196,8 +196,9 @@ export async function handleSandboxAction(
   return { ...res, report };
 }
 
-export async function handleTestCommand(
+async function executeTestCommand(
   input: RpcInput<typeof openshellTestCommandRpc>,
+  signal?: AbortSignal,
 ): Promise<RpcOutput<typeof openshellTestCommandRpc>> {
   const report = await inspectFullEnvironment({
     cwd: input.cwd,
@@ -212,9 +213,16 @@ export async function handleTestCommand(
       command: input.command,
       cwd: input.cwd,
       mode,
+      signal,
     });
   }
   return { evalResult, execResult, report };
+}
+
+export async function handleTestCommand(
+  input: RpcInput<typeof openshellTestCommandRpc>,
+): Promise<RpcOutput<typeof openshellTestCommandRpc>> {
+  return executeTestCommand(input);
 }
 
 export function createOpenShellAgentTools(defaultCwd: string): AgentToolDefinition[] {
@@ -229,7 +237,7 @@ export function createOpenShellAgentTools(defaultCwd: string): AgentToolDefiniti
         cwd: z.string().optional().describe("Working directory inside the workspace."),
         mode: z.enum(["auto", "sandbox", "host"]).optional(),
       }),
-      async execute(args) {
+      async execute(args, context) {
         const effectiveCwd = args.cwd || defaultCwd;
         const report = await inspectFullEnvironment({
           cwd: effectiveCwd,
@@ -259,11 +267,13 @@ export function createOpenShellAgentTools(defaultCwd: string): AgentToolDefiniti
                 command: args.command,
                 cwd: effectiveCwd,
                 homeDir: getHomeDir(),
+                signal: context?.signal,
               })
             : await runTestCommand({
                 command: args.command,
                 cwd: effectiveCwd,
                 mode: effectiveMode,
+                signal: context?.signal,
               });
 
         const parts = [
@@ -435,8 +445,11 @@ export function createOpenShellAgentTools(defaultCwd: string): AgentToolDefiniti
         execute: z.boolean().optional(),
         mode: z.enum(["auto", "sandbox", "host"]).optional(),
       }),
-      async execute(args) {
-        const out = await handleTestCommand({ ...args, cwd: args.cwd || defaultCwd });
+      async execute(args, context) {
+        const out = await executeTestCommand(
+          { ...args, cwd: args.cwd || defaultCwd },
+          context?.signal,
+        );
         const lines = [
           `[${out.evalResult.verdict.toUpperCase()}] ${out.evalResult.summary}`,
           ...out.evalResult.sandboxChecks.map(

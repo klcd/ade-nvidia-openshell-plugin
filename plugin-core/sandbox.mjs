@@ -39,6 +39,26 @@ const SHARED_PRUNE_NAMES = [
   '.orca-openshell-l7-requests',
 ]
 
+const PROTECTED_SYNC_BACK_PREFIXES = [
+  '.agents/policies',
+  '.agents/permissions',
+  '.claude',
+  '.codex',
+  '.beads',
+  '.git',
+  '.orca-openshell-l7-requests',
+]
+
+const SYNC_BACK_PRUNE_PATHS = [
+  './.agents/policies',
+  './.agents/permissions',
+  './.claude',
+  './.codex',
+  './.beads',
+  './.git',
+  './.orca-openshell-l7-requests',
+]
+
 export function getAugmentedEnv(homeDir = getHomeDir()) {
   const user = process.env.USER || path.basename(homeDir) || ''
   const currentDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean)
@@ -212,6 +232,132 @@ function isSshControlAlive(sockPath, cfgPath, sshHost) {
   }
 }
 
+function isPidAlive(pid) {
+  if (typeof pid !== 'number' || !Number.isFinite(pid) || pid <= 1) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return err?.code === 'EPERM'
+  }
+}
+
+function normalizeSyncRelPath(relPath) {
+  if (typeof relPath !== 'string') return ''
+  let s = relPath.trim().replace(/\\/g, '/')
+  while (s.startsWith('./')) s = s.slice(2)
+  s = s.replace(/\/{2,}/g, '/').replace(/\/+$/, '')
+  return s
+}
+
+/** Return true when a sync-back relative path targets control-plane files or escapes the workspace. */
+export function isProtectedSyncBackPath(relPath) {
+  if (typeof relPath !== 'string') return true
+  const raw = relPath.trim()
+  if (!raw || raw.includes('\0')) return true
+  if (raw.startsWith('/') || raw.startsWith('\\') || /^[a-zA-Z]:/.test(raw)) return true
+  const norm = normalizeSyncRelPath(raw)
+  if (!norm || norm === '.') return true
+  const segments = norm.split('/')
+  if (segments.some(seg => seg === '..' || seg === '.')) return true
+  const lower = norm.toLowerCase()
+  for (const prefix of PROTECTED_SYNC_BACK_PREFIXES) {
+    if (lower === prefix || lower.startsWith(`${prefix}/`)) return true
+  }
+  if (segments.some(seg => {
+    const ls = seg.toLowerCase()
+    return ls === '.git' || ls === '.orca-openshell-l7-requests'
+  })) {
+    return true
+  }
+  return false
+}
+
+function hasHostSymlinkComponent(workspaceRoot, normRelPath) {
+  const resolvedRoot = path.resolve(workspaceRoot)
+  const segments = normRelPath.split('/').filter(Boolean)
+  let cursor = resolvedRoot
+  for (const seg of segments) {
+    cursor = path.join(cursor, seg)
+    try {
+      if (fs.lstatSync(cursor).isSymbolicLink()) return true
+    } catch {
+      break
+    }
+  }
+  return false
+}
+
+/** Filter sync-back paths to exclude protected control-plane paths, traversal, and host symlink targets. */
+export function filterSafeSyncPaths(paths, workspaceRoot) {
+  if (!Array.isArray(paths)) return []
+  const resolvedRoot = workspaceRoot ? path.resolve(workspaceRoot) : null
+  const seen = new Set()
+  const safe = []
+  for (const entry of paths) {
+    if (typeof entry !== 'string' || !entry) continue
+    if (isProtectedSyncBackPath(entry)) continue
+    const norm = normalizeSyncRelPath(entry)
+    if (resolvedRoot) {
+      const dest = path.resolve(resolvedRoot, norm)
+      if (!dest.startsWith(`${resolvedRoot}${path.sep}`)) continue
+      if (hasHostSymlinkComponent(resolvedRoot, norm)) continue
+    }
+    if (!seen.has(entry)) {
+      seen.add(entry)
+      safe.push(entry)
+    }
+  }
+  return safe
+}
+
+/** Inspect a tar buffer via tvf/tf, reject non-regular files and protected/traversal paths, and extract safely. */
+export function extractSafeTarBuffer(tarBuf, workspaceRoot, scratchDir = os.tmpdir()) {
+  if (!tarBuf || tarBuf.length === 0) return []
+  const resolvedRoot = path.resolve(workspaceRoot)
+  const tfOut = execFileSync('tar', ['-tf', '-'], {
+    input: tarBuf,
+    encoding: 'utf8',
+    stdio: ['pipe', 'pipe', 'ignore'],
+    maxBuffer: 16 * 1024 * 1024,
+    timeout: 8000,
+  })
+  const tvfOut = execFileSync('tar', ['-tvf', '-'], {
+    input: tarBuf,
+    encoding: 'utf8',
+    stdio: ['pipe', 'pipe', 'ignore'],
+    maxBuffer: 16 * 1024 * 1024,
+    timeout: 8000,
+  })
+  const rawPaths = tfOut.split(/\r?\n/).filter(Boolean)
+  const verboseLines = tvfOut.split(/\r?\n/).filter(Boolean)
+  if (rawPaths.length === 0 || rawPaths.length !== verboseLines.length) return []
+
+  const regularFileEntries = []
+  for (let i = 0; i < rawPaths.length; i++) {
+    // Only extract regular files ('-'); reject symlinks ('l'), hardlinks ('h'), devices, fifos, etc.
+    if (verboseLines[i][0] !== '-') continue
+    regularFileEntries.push(rawPaths[i])
+  }
+
+  const safeEntries = filterSafeSyncPaths(regularFileEntries, resolvedRoot)
+  if (safeEntries.length === 0) return []
+
+  fs.mkdirSync(scratchDir, { recursive: true })
+  const listFile = path.join(scratchDir, `down-${process.pid}-${Date.now()}.list`)
+  fs.writeFileSync(listFile, `${safeEntries.join('\n')}\n`)
+  try {
+    execFileSync(
+      'tar',
+      ['--no-same-owner', '--no-same-permissions', '-xf', '-', '-C', resolvedRoot, '-T', listFile],
+      { input: tarBuf, stdio: ['pipe', 'ignore', 'ignore'], timeout: 10000 }
+    )
+    return safeEntries
+  } finally {
+    try { fs.unlinkSync(listFile) } catch {}
+  }
+}
+
 function buildFindPruneArgs() {
   const args = ['(']
   SHARED_PRUNE_NAMES.forEach((name, idx) => {
@@ -220,6 +366,13 @@ function buildFindPruneArgs() {
   })
   args.push(')', '-prune')
   return args
+}
+
+function buildSyncBackFindPruneExpr() {
+  return [
+    ...SHARED_PRUNE_NAMES.map(n => `-name ${shellQuote(n)}`),
+    ...SYNC_BACK_PRUNE_PATHS.map(p => `-path ${shellQuote(p)}`),
+  ].join(' -o ')
 }
 
 function syncHostDeltaToSandbox(workspaceRoot, containerRoot, ctrl, isNewSandbox) {
@@ -257,7 +410,15 @@ function syncHostDeltaToSandbox(workspaceRoot, containerRoot, ctrl, isNewSandbox
   } catch {}
 }
 
-function runRemoteBash(ctrl, containerCwd, containerRoot, commandLine, timeoutMs) {
+function runRemoteBash(ctrl, containerCwd, containerRoot, commandLine, timeoutMs, signal) {
+  if (signal?.aborted) {
+    return Promise.resolve({
+      exitCode: 130,
+      stdout: '',
+      stderr: 'Command aborted.',
+      aborted: true,
+    })
+  }
   return new Promise(resolve => {
     const remoteScript = [
       `cd ${shellQuote(containerCwd)} 2>/dev/null || cd ${shellQuote(containerRoot)}`,
@@ -274,6 +435,8 @@ function runRemoteBash(ctrl, containerCwd, containerRoot, commandLine, timeoutMs
       { stdio: ['ignore', 'pipe', 'pipe'] }
     )
     let timedOut = false
+    let aborted = false
+    let killTimer = null
     const timer = timeoutMs
       ? setTimeout(() => {
           timedOut = true
@@ -281,21 +444,49 @@ function runRemoteBash(ctrl, containerCwd, containerRoot, commandLine, timeoutMs
         }, timeoutMs)
       : null
 
+    const onAbort = () => {
+      aborted = true
+      try { child.kill('SIGTERM') } catch {}
+      killTimer = setTimeout(() => {
+        try { child.kill('SIGKILL') } catch {}
+      }, 500)
+      killTimer.unref?.()
+    }
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true })
+    }
+
+    const cleanup = () => {
+      if (timer) clearTimeout(timer)
+      if (killTimer) clearTimeout(killTimer)
+      if (signal) signal.removeEventListener('abort', onAbort)
+    }
+
     child.stdout.on('data', chunk => stdoutChunks.push(Buffer.from(chunk)))
     child.stderr.on('data', chunk => stderrChunks.push(Buffer.from(chunk)))
     child.on('close', code => {
-      if (timer) clearTimeout(timer)
+      cleanup()
       const stdout = Buffer.concat(stdoutChunks).toString('utf8')
       const stderr = Buffer.concat(stderrChunks).toString('utf8')
       resolve({
-        exitCode: timedOut ? 124 : code ?? 1,
+        exitCode: aborted ? 130 : timedOut ? 124 : code ?? 1,
         stdout,
-        stderr: timedOut ? `${stderr}\nCommand timed out after ${timeoutMs}ms.`.trim() : stderr,
+        stderr: aborted
+          ? `${stderr}\nCommand aborted.`.trim()
+          : timedOut
+            ? `${stderr}\nCommand timed out after ${timeoutMs}ms.`.trim()
+            : stderr,
+        aborted,
       })
     })
     child.on('error', err => {
-      if (timer) clearTimeout(timer)
-      resolve({ exitCode: 1, stdout: '', stderr: err?.message || String(err) })
+      cleanup()
+      resolve({
+        exitCode: aborted ? 130 : 1,
+        stdout: '',
+        stderr: aborted ? 'Command aborted.' : err?.message || String(err),
+        aborted,
+      })
     })
   })
 }
@@ -313,7 +504,208 @@ export function createSandbox(rawConfig = AGENT_CONFIG) {
     return config.defaultSandboxImage
   }
 
-  async function runDoctorChecks({ homeDir = getHomeDir(), cwd = process.cwd() } = {}) {
+  async function cleanupStaleRuntimeState({
+    homeDir = getHomeDir(),
+    maxLockAgeMs = 30000,
+    maxCtrlAgeMs = 15 * 60 * 1000,
+    tmpDir = os.tmpdir(),
+    liveSandboxes = null,
+    openshellBin = null,
+    env = null,
+  } = {}) {
+    const result = {
+      removedLocks: [],
+      removedCtrlDirs: [],
+      removedTempDirs: [],
+      prunedRegistryEntries: [],
+      prunedSessionEgressCount: 0,
+      sandboxListChecked: false,
+    }
+
+    // 1. Clean dead-PID or expired .lock directories in ~/.config/orca-openshell/
+    const configDir = state.getConfigDir(homeDir)
+    if (fs.existsSync(configDir)) {
+      let entries = []
+      try {
+        entries = fs.readdirSync(configDir, { withFileTypes: true })
+      } catch {}
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue
+        const isStaleMarked = /\.lock\.stale-/.test(entry.name)
+        const isLock = entry.name.endsWith('.lock') || isStaleMarked
+        if (!isLock) continue
+        const lockDir = path.join(configDir, entry.name)
+        let shouldRemove = false
+        try {
+          if (isStaleMarked) {
+            shouldRemove = true
+          } else {
+            const ownerPath = path.join(lockDir, 'owner.json')
+            if (fs.existsSync(ownerPath)) {
+              const owner = JSON.parse(fs.readFileSync(ownerPath, 'utf8'))
+              if (!isPidAlive(owner?.pid)) {
+                shouldRemove = true
+              } else if (typeof owner?.createdAt === 'number' && Date.now() - owner.createdAt > maxLockAgeMs) {
+                shouldRemove = true
+              }
+            } else {
+              const stat = fs.statSync(lockDir)
+              if (Date.now() - stat.mtimeMs > maxLockAgeMs) {
+                shouldRemove = true
+              }
+            }
+          }
+        } catch {
+          shouldRemove = true
+        }
+        if (shouldRemove) {
+          try {
+            fs.rmSync(lockDir, { recursive: true, force: true })
+            result.removedLocks.push(lockDir)
+          } catch {}
+        }
+      }
+    }
+
+    // 2. Clean stale *-openshell-ctrl and temp dirs in os.tmpdir()
+    if (tmpDir && fs.existsSync(tmpDir)) {
+      let tmpEntries = []
+      try {
+        tmpEntries = fs.readdirSync(tmpDir, { withFileTypes: true })
+      } catch {}
+      const ctrlRootPattern = /^(?:[a-z0-9_-]+-openshell-ctrl|openshell-ctrl)$/
+      const tempPolicyPattern = /^(?:claude|agy|codex|paseo|openshell)-openshell-(?!ctrl$).+/
+      for (const entry of tmpEntries) {
+        if (!entry.isDirectory()) continue
+        const fullEntry = path.join(tmpDir, entry.name)
+        if (ctrlRootPattern.test(entry.name)) {
+          let sbDirs = []
+          try {
+            sbDirs = fs.readdirSync(fullEntry, { withFileTypes: true })
+          } catch {}
+          for (const sbEntry of sbDirs) {
+            if (!sbEntry.isDirectory()) continue
+            const sbCtrlDir = path.join(fullEntry, sbEntry.name)
+            const sockPath = path.join(sbCtrlDir, 'ctrl.sock')
+            const cfgPath = path.join(sbCtrlDir, 'ssh.cfg')
+            let sshHost = `openshell-${sbEntry.name}`
+            try {
+              if (fs.existsSync(cfgPath)) {
+                const m = /^\s*Host\s+(\S+)/m.exec(fs.readFileSync(cfgPath, 'utf8'))
+                if (m?.[1]) sshHost = m[1]
+              }
+            } catch {}
+
+            if (isSshControlAlive(sockPath, cfgPath, sshHost)) continue
+
+            let shouldRemove = false
+            if (fs.existsSync(sockPath)) {
+              shouldRemove = true
+            } else {
+              try {
+                const stat = fs.statSync(sbCtrlDir)
+                if (Date.now() - stat.mtimeMs >= maxCtrlAgeMs) {
+                  shouldRemove = true
+                }
+              } catch {}
+            }
+
+            if (shouldRemove) {
+              try {
+                fs.rmSync(sbCtrlDir, { recursive: true, force: true })
+                result.removedCtrlDirs.push(sbCtrlDir)
+              } catch {}
+            }
+          }
+          try {
+            if (fs.readdirSync(fullEntry).length === 0) {
+              fs.rmdirSync(fullEntry)
+            }
+          } catch {}
+        } else if (tempPolicyPattern.test(entry.name)) {
+          try {
+            const stat = fs.statSync(fullEntry)
+            if (Date.now() - stat.mtimeMs >= maxCtrlAgeMs) {
+              fs.rmSync(fullEntry, { recursive: true, force: true })
+              result.removedTempDirs.push(fullEntry)
+            }
+          } catch {}
+        }
+      }
+    }
+
+    // 3. Prune sandbox-registry.json and session-egress.json ONLY when live sandbox list succeeds
+    let liveNames = null
+    if (Array.isArray(liveSandboxes)) {
+      liveNames = new Set(liveSandboxes.map(s => (typeof s === 'string' ? s : s?.name)).filter(Boolean))
+      result.sandboxListChecked = true
+    } else {
+      const resolvedEnv = env || getAugmentedEnv(homeDir)
+      const bin = openshellBin || resolveBinary('openshell', homeDir)
+      const sbRes = await runCmdAsync(bin, ['sandbox', 'list', '-o', 'json'], {
+        env: resolvedEnv,
+        timeoutMs: 2500,
+      })
+      if (sbRes.ok) {
+        const trimmed = sbRes.stdout.trim()
+        let parsedOk = false
+        if (trimmed.startsWith('{')) {
+          try {
+            const parsed = JSON.parse(trimmed)
+            if (Array.isArray(parsed?.sandboxes)) parsedOk = true
+          } catch {}
+        } else if (trimmed.length > 0) {
+          parsedOk = true
+        }
+        if (parsedOk) {
+          liveNames = new Set(parseSandboxListJson(sbRes.stdout).map(s => s.name).filter(Boolean))
+          result.sandboxListChecked = true
+        }
+      }
+    }
+
+    if (result.sandboxListChecked && liveNames) {
+      const regPath = state.getRegistryFilePath(homeDir)
+      if (fs.existsSync(regPath)) {
+        state.withStateLock(regPath, () => {
+          const current = state.readJsonSafe(regPath, {})
+          if (!current || typeof current !== 'object') return
+          let changed = false
+          const next = { ...current }
+          for (const sbName of Object.keys(next)) {
+            if (!liveNames.has(sbName)) {
+              delete next[sbName]
+              result.prunedRegistryEntries.push(sbName)
+              changed = true
+            }
+          }
+          if (changed) state.writeJsonAtomic(regPath, next)
+        })
+      }
+
+      const egressPath = state.getSessionEgressFilePath(homeDir)
+      if (fs.existsSync(egressPath)) {
+        state.withStateLock(egressPath, () => {
+          const parsed = state.readJsonSafe(egressPath, { entries: [] })
+          const entries = Array.isArray(parsed?.entries) ? parsed.entries : []
+          const nextEntries = entries.filter(item => {
+            if (item?.sandboxName && !liveNames.has(item.sandboxName)) {
+              result.prunedSessionEgressCount += 1
+              return false
+            }
+            return true
+          })
+          if (nextEntries.length !== entries.length) {
+            state.writeJsonAtomic(egressPath, { entries: nextEntries })
+          }
+        })
+      }
+    }
+
+    return result
+  }
+
+  async function runDoctorChecks({ homeDir = getHomeDir(), cwd = process.cwd(), cleanup = false } = {}) {
     const env = getAugmentedEnv(homeDir)
     const runtime = detectContainerRuntime(cwd)
     if (runtime.insideContainer) {
@@ -327,6 +719,7 @@ export function createSandbox(rawConfig = AGENT_CONFIG) {
     }
 
     const openshellBin = resolveBinary('openshell', homeDir)
+    const cleanupResult = cleanup ? await cleanupStaleRuntimeState({ homeDir, openshellBin, env }) : null
     const binDir = path.join(homeDir, '.local', 'bin')
     const [cliVer, gwInfo, images] = await Promise.all([
       runCmdAsync(openshellBin, ['--version'], { env, timeoutMs: 2500 }),
@@ -392,6 +785,7 @@ export function createSandbox(rawConfig = AGENT_CONFIG) {
       images,
       wrappers,
       policies,
+      ...(cleanupResult ? { cleanup: cleanupResult } : {}),
     }
   }
 
@@ -550,7 +944,7 @@ export function createSandbox(rawConfig = AGENT_CONFIG) {
   }
 
   function syncSandboxDeltaToHost(workspaceRoot, containerRoot, ctrl, startEpochSec) {
-    const pruneExpr = SHARED_PRUNE_NAMES.map(n => `-name ${shellQuote(n)}`).join(' -o ')
+    const pruneExpr = buildSyncBackFindPruneExpr()
     const marker = `/tmp/${config.syncMarkerPrefix}-${process.pid}`
     const remoteCmd = [
       `touch -d @${Math.max(0, startEpochSec - 1)} ${marker}`,
@@ -565,11 +959,7 @@ export function createSandbox(rawConfig = AGENT_CONFIG) {
         { stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024, timeout: 12000 }
       )
       if (tarBuf && tarBuf.length > 0) {
-        execFileSync('tar', ['-xf', '-', '-C', workspaceRoot], {
-          input: tarBuf,
-          stdio: ['pipe', 'ignore', 'ignore'],
-          timeout: 10000,
-        })
+        extractSafeTarBuffer(tarBuf, workspaceRoot, ctrl.ctrlDir)
       }
     } catch {}
     try {
@@ -671,8 +1061,21 @@ export function createSandbox(rawConfig = AGENT_CONFIG) {
     timeoutMs = 120000,
     sandboxImage = resolveDefaultSandboxImage(),
     homeDir = getHomeDir(),
+    signal,
   }) {
     const workspaceRoot = resolveGitWorkspaceInfo(cwd).projectRoot
+    if (signal?.aborted) {
+      return {
+        sandboxName: deterministicSandboxName(workspaceRoot),
+        workspacePath: workspaceRoot,
+        containerCwd: '',
+        exitCode: 130,
+        stdout: '',
+        stderr: 'Command aborted.',
+        aborted: true,
+        blockedEgress: null,
+      }
+    }
     const projectName = path.basename(workspaceRoot) || 'workspace'
     const containerRoot = `/sandbox/${projectName}`
     const normCwd = normalizeWorktreePath(cwd)
@@ -692,14 +1095,28 @@ export function createSandbox(rawConfig = AGENT_CONFIG) {
       sandboxImage,
       homeDir,
     })
+    if (signal?.aborted) {
+      return {
+        sandboxName,
+        workspacePath: workspaceRoot,
+        containerCwd,
+        exitCode: 130,
+        stdout: '',
+        stderr: 'Command aborted.',
+        aborted: true,
+        blockedEgress: null,
+      }
+    }
     const ctrl = ensureSshControlMaster(openshellBin, sandboxName, env)
     syncHostDeltaToSandbox(workspaceRoot, containerRoot, ctrl, isNew)
 
     const startEpochSec = Math.floor(Date.now() / 1000)
-    const res = await runRemoteBash(ctrl, containerCwd, containerRoot, command, timeoutMs)
-    syncSandboxDeltaToHost(workspaceRoot, containerRoot, ctrl, startEpochSec)
+    const res = await runRemoteBash(ctrl, containerCwd, containerRoot, command, timeoutMs, signal)
+    if (!res.aborted) {
+      syncSandboxDeltaToHost(workspaceRoot, containerRoot, ctrl, startEpochSec)
+    }
 
-    const blockedEgress = detectBlockedEgress(command, res.exitCode, res.stdout, res.stderr)
+    const blockedEgress = res.aborted ? null : detectBlockedEgress(command, res.exitCode, res.stdout, res.stderr)
     return {
       sandboxName,
       workspacePath: workspaceRoot,
@@ -707,12 +1124,31 @@ export function createSandbox(rawConfig = AGENT_CONFIG) {
       exitCode: res.exitCode,
       stdout: res.stdout,
       stderr: res.stderr,
+      aborted: Boolean(res.aborted),
       blockedEgress,
     }
   }
 
-  async function runTestCommand({ command, cwd = process.cwd(), mode = 'auto', sandboxImage = resolveDefaultSandboxImage() }) {
+  async function runTestCommand({
+    command,
+    cwd = process.cwd(),
+    mode = 'auto',
+    sandboxImage = resolveDefaultSandboxImage(),
+    homeDir = getHomeDir(),
+    signal,
+  }) {
     const runtime = detectContainerRuntime(cwd)
+    if (signal?.aborted) {
+      return {
+        exitCode: 130,
+        stdout: '',
+        stderr: 'Command aborted.',
+        aborted: true,
+        durationMs: 0,
+        sandboxName: runtime.sandboxName || 'host',
+        blockedEgress: null,
+      }
+    }
     if (runtime.insideContainer || mode === 'host') {
       const start = Date.now()
       try {
@@ -721,30 +1157,37 @@ export function createSandbox(rawConfig = AGENT_CONFIG) {
           encoding: 'utf8',
           timeout: 45000,
           maxBuffer: 4 * 1024 * 1024,
+          signal,
         })
         return {
           exitCode: 0,
           stdout: stdout || '',
           stderr: stderr || '',
+          aborted: false,
           durationMs: Date.now() - start,
           sandboxName: runtime.sandboxName || 'host',
           blockedEgress: null,
         }
       } catch (err) {
+        const aborted = Boolean(signal?.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR')
         const stdout = typeof err?.stdout === 'string' ? err.stdout : ''
-        const stderr = typeof err?.stderr === 'string' ? err.stderr : err?.message || String(err)
+        const rawStderr = typeof err?.stderr === 'string' ? err.stderr : err?.message || String(err)
+        const stderr = aborted
+          ? (rawStderr ? `${rawStderr}\nCommand aborted.`.trim() : 'Command aborted.')
+          : rawStderr
         return {
-          exitCode: typeof err?.code === 'number' ? err.code : 1,
+          exitCode: aborted ? 130 : (typeof err?.code === 'number' ? err.code : 1),
           stdout,
           stderr,
+          aborted,
           durationMs: Date.now() - start,
           sandboxName: runtime.sandboxName || 'host',
-          blockedEgress: runtime.insideContainer ? detectBlockedEgress(command, 1, stdout, stderr) : null,
+          blockedEgress: !aborted && runtime.insideContainer ? detectBlockedEgress(command, 1, stdout, stderr) : null,
         }
       }
     }
     const start = Date.now()
-    const out = await execCommandInSandbox({ command, cwd, timeoutMs: 45000, sandboxImage })
+    const out = await execCommandInSandbox({ command, cwd, timeoutMs: 45000, sandboxImage, homeDir, signal })
     return { ...out, durationMs: Date.now() - start }
   }
 
@@ -756,6 +1199,10 @@ export function createSandbox(rawConfig = AGENT_CONFIG) {
     detectContainerRuntime,
     parseSandboxListJson,
     inspectDockerImages,
+    isProtectedSyncBackPath,
+    filterSafeSyncPaths,
+    extractSafeTarBuffer,
+    cleanupStaleRuntimeState,
     runDoctorChecks,
     matchSandboxesForWorkspace,
     deterministicSandboxName,
@@ -770,6 +1217,7 @@ export function createSandbox(rawConfig = AGENT_CONFIG) {
 const defaultSandbox = createSandbox(AGENT_CONFIG)
 
 export const {
+  cleanupStaleRuntimeState,
   runDoctorChecks,
   matchSandboxesForWorkspace,
   deterministicSandboxName,
