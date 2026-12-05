@@ -1,0 +1,53 @@
+{
+  "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
+  "name": "openshell-bridge",
+  "displayName": "OpenShell Bridge",
+  "version": "0.4.1",
+  "description": "Zero-leak NVIDIA OpenShell sandbox isolation, Landlock filesystem policies, interactive L7 network egress approval, and readiness diagnostics for Claude Code.",
+  "author": {
+    "name": "Cedric Klinkert",
+    "url": "https://github.com/klcd"
+  },
+  "homepage": "https://github.com/klcd/ade-nvidia-openshell-plugin",
+  "repository": "https://github.com/klcd/ade-nvidia-openshell-plugin",
+  "license": "MIT",
+  "keywords": [
+    "openshell",
+    "sandbox",
+    "landlock",
+    "egress",
+    "security",
+    "docker",
+    "nvidia",
+    "orca"
+  ],
+  "engines": {
+    "claude-code": ">=2.1.326"
+  },
+  "userConfig": {
+    "default_sandbox_mode": {
+      "type": "boolean",
+      "title": "Default Sandbox Mode",
+      "description": "Fallback mode when a repository has no explicit entry in ~/.config/orca-openshell/sandbox-mode.json",
+      "default": false
+    },
+    "auto_route_bash": {
+      "type": "boolean",
+      "title": "Route Bash Through OpenShell Sandbox",
+      "description": "When host-side Sandbox Mode is active, execute Bash tool calls inside the repository's OpenShell sandbox container with interactive L7 egress prompts",
+      "default": true
+    },
+    "show_status_band": {
+      "type": "boolean",
+      "title": "Show Above-Prompt Status Strip",
+      "description": "Display a compact OpenShell status strip above the Claude Code prompt",
+      "default": true
+    },
+    "sandbox_image": {
+      "type": "string",
+      "title": "Claude Sandbox Docker Image",
+      "description": "Container image used when launching a host-side Claude Code OpenShell sandbox",
+      "default": "openshell-claude:latest"
+    }
+  }
+}

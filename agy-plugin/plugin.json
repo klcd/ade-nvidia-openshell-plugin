@@ -1,0 +1,30 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "openshell-bridge",
+  "displayName": "OpenShell Bridge",
+  "version": "0.4.1",
+  "description": "Zero-leak NVIDIA OpenShell sandbox isolation, Landlock filesystem policies, interactive L7 network egress approval, and readiness diagnostics.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the OpenShell Bridge dashboard and inspect L7 egress and sandbox status",
+    "Run openshell_doctor to verify OpenShell CLI, gateway, Docker images, and policies",
+    "Test whether a shell command passes Landlock, CLI permission, and L7 egress rules"
+  ],
+  "author": {
+    "name": "Cedric Klinkert",
+    "url": "https://github.com/klcd"
+  },
+  "homepage": "https://github.com/klcd/ade-nvidia-openshell-plugin",
+  "repository": "https://github.com/klcd/ade-nvidia-openshell-plugin",
+  "license": "MIT",
+  "keywords": [
+    "openshell",
+    "sandbox",
+    "landlock",
+    "egress",
+    "security",
+    "docker",
+    "nvidia",
+    "orca"
+  ]
+}

@@ -1,0 +1,35 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "klcd-openshell",
+  "description": "NVIDIA OpenShell sandbox isolation, Landlock filesystem policies, L7 egress control, and environment readiness tooling for coding agents.",
+  "owner": {
+    "name": "Cedric Klinkert",
+    "url": "https://github.com/klcd"
+  },
+  "plugins": [
+    {
+      "name": "openshell-bridge",
+      "source": "./claude-plugin",
+      "description": "Zero-leak NVIDIA OpenShell sandbox isolation, interactive L7 network egress approval, Landlock filesystem inspection, and readiness checks for Claude Code.",
+      "version": "0.4.1",
+      "author": {
+        "name": "Cedric Klinkert",
+        "url": "https://github.com/klcd"
+      },
+      "homepage": "https://github.com/klcd/ade-nvidia-openshell-plugin",
+      "repository": "https://github.com/klcd/ade-nvidia-openshell-plugin",
+      "license": "MIT",
+      "category": "security",
+      "keywords": [
+        "openshell",
+        "sandbox",
+        "landlock",
+        "egress",
+        "security",
+        "docker",
+        "nvidia",
+        "orca"
+      ]
+    }
+  ]
+}

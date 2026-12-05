@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>OpenShell Bridge</title>
+<style>
+  :root {
+    --bg: var(--color-background-primary, #0d1117);
+    --bg2: var(--color-background-secondary, #161b22);
+    --bg3: var(--color-background-tertiary, #21262d);
+    --fg: var(--color-text-primary, #e6edf3);
+    --fg2: var(--color-text-secondary, #8b949e);
+    --border: var(--color-border-primary, #30363d);
+    --ok: var(--color-text-success, #3fb950);
+    --warn: var(--color-text-warning, #d29922);
+    --err: var(--color-text-danger, #f85149);
+    --info: var(--color-text-info, #58a6ff);
+    --accent: #76b900;
+    --font: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 12px;
+    background: var(--bg);
+    color: var(--fg);
+    font: 12px/1.45 var(--font);
+  }
+  .hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
+  .title { font-size: 14px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .pill {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    border: 1px solid var(--border);
+    background: var(--bg2);
+  }
+  .pill.sandbox { color: var(--ok); border-color: var(--ok); }
+  .pill.host { color: var(--warn); border-color: var(--warn); }
+  .pill.container { color: var(--info); border-color: var(--info); }
+  .pill.err { color: var(--err); border-color: var(--err); }
+  .tabs {
+    display: flex;
+    gap: 4px;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 6px;
+    margin-bottom: 10px;
+    flex-wrap: wrap;
+  }
+  button, select, input {
+    font: inherit;
+    color: var(--fg);
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 9px;
+  }
+  button { cursor: pointer; }
+  button:hover { background: var(--bg3); }
+  button.active { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  button.primary { background: var(--accent); color: #0b0f17; border-color: var(--accent); font-weight: 700; }
+  .card {
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px;
+    margin-bottom: 8px;
+  }
+  .row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 0;
+    border-bottom: 1px solid var(--bg3);
+    flex-wrap: wrap;
+  }
+  .row:last-child { border-bottom: none; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+  .sub { color: var(--fg2); font-size: 11px; }
+  .form-row { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+  .form-row input { flex: 1; min-width: 120px; }
+  pre {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px;
+    overflow: auto;
+    max-height: 180px;
+    margin: 6px 0 0;
+  }
+</style>
+</head>
+<body>
+  <div class="hdr">
+    <div class="title">
+      <span>OpenShell Bridge</span>
+      <span id="modePill" class="pill">LOADING</span>
+    </div>
+    <div style="display:flex;gap:6px;">
+      <button id="toggleBtn">Toggle Mode</button>
+      <button id="refreshBtn">Refresh</button>
+    </div>
+  </div>
+  <div class="tabs">
+    <button class="tab active" data-tab="egress">Egress</button>
+    <button class="tab" data-tab="fs">Filesystem</button>
+    <button class="tab" data-tab="setup">Setup</button>
+    <button class="tab" data-tab="settings">Settings &amp; Test</button>
+  </div>
+  <div id="notice" class="sub" style="margin-bottom:8px;"></div>
+  <div id="content"></div>
+
+<script>
+(() => {
+  let rpcId = 1;
+  const pending = new Map();
+  let activeTab = 'egress';
+  let state = { report: null, testOut: null, notice: '' };
+
+  function esc(val) {
+    return String(val ?? '').replace(/[&<>"']/g, ch => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    })[ch]);
+  }
+
+  function applyContext(ctx) {
+    if (!ctx) return;
+    if (ctx.theme) document.documentElement.dataset.theme = ctx.theme;
+    const vars = ctx.styles && ctx.styles.variables;
+    if (vars) {
+      for (const [k, v] of Object.entries(vars)) {
+        if (typeof v === 'string') document.documentElement.style.setProperty(k, v);
+      }
+    }
+  }
+
+  function sendRpc(method, params) {
+    const id = rpcId++;
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      window.parent.postMessage({ jsonrpc: '2.0', id, method, params }, '*');
+    });
+  }
+
+  function notifyRpc(method, params) {
+    window.parent.postMessage({ jsonrpc: '2.0', method, params }, '*');
+  }
+
+  async function callTool(name, args = {}) {
+    const res = await sendRpc('tools/call', { name, arguments: args });
+    if (res?.isError) {
+      throw new Error(res?.content?.[0]?.text || 'Tool call failed');
+    }
+    return res;
+  }
+
+  window.addEventListener('message', ev => {
+    const msg = ev.data;
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.id && pending.has(msg.id)) {
+      const h = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.error) h.reject(new Error(msg.error.message || 'RPC error'));
+      else h.resolve(msg.result);
+      return;
+    }
+    if (msg.method === 'ui/notifications/host-context-changed') {
+      applyContext(msg.params);
+    } else if (msg.method === 'ui/notifications/tool-result') {
+      const sc = msg.params?.structuredContent;
+      if (sc && (sc.workspacePath || sc.endpoints)) {
+        state.report = sc;
+        render();
+      }
+    }
+  });
+
+  async function refresh(includeDoctor = true) {
+    try {
+      state.notice = 'Refreshing OpenShell state...';
+      render();
+      const res = await callTool('openshell_inspect', { includeDoctor });
+      if (res?.structuredContent) state.report = res.structuredContent;
+      state.notice = '';
+    } catch (err) {
+      state.notice = err.message || String(err);
+    }
+    render();
+  }
+
+  function render() {
+    const r = state.report;
+    const pill = document.getElementById('modePill');
+    const toggleBtn = document.getElementById('toggleBtn');
+    const noticeEl = document.getElementById('notice');
+    noticeEl.textContent = state.notice || (r ? `${r.projectName} · ${r.workspacePath}` : '');
+
+    if (!r) {
+      pill.textContent = 'LOADING';
+      pill.className = 'pill';
+      document.getElementById('content').innerHTML = '<div class="card sub">Loading OpenShell report...</div>';
+      return;
+    }
+
+    if (r.insideContainer) {
+      pill.textContent = 'CONTAINER';
+      pill.className = 'pill container';
+      toggleBtn.style.display = 'none';
+    } else {
+      toggleBtn.style.display = '';
+      pill.textContent = r.sandboxEnabled ? 'SANDBOX' : 'HOSTMODE';
+      pill.className = 'pill ' + (r.sandboxEnabled ? 'sandbox' : 'host');
+      toggleBtn.textContent = r.sandboxEnabled ? 'Switch to Hostmode' : 'Enable Sandbox';
+    }
+
+    document.querySelectorAll('.tab').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.tab === activeTab);
+    });
+
+    const root = document.getElementById('content');
+    if (activeTab === 'egress') {
+      const eps = r.endpoints || [];
+      const rows = eps.length
+        ? eps.map(ep => {
+            const rules = ep.l7Rules?.length
+              ? ep.l7Rules.map(x => `${x.action.toUpperCase()} ${x.method} ${x.path}`).join(', ')
+              : ep.access;
+            const rmBtn = ep.isTemporary
+              ? `<button data-rm-host="${esc(ep.host)}" data-rm-port="${esc(ep.port)}" data-rm-sb="${esc(ep.sandboxName || '')}">Remove</button>`
+              : '';
+            return `<div class="row">
+              <div><span class="mono">${esc(ep.host)}:${esc(ep.port)}</span> <span class="pill">${esc(ep.source)}</span><div class="sub mono">${esc(rules)}</div></div>
+              ${rmBtn}
+            </div>`;
+          }).join('')
+        : '<div class="sub">No L7 endpoints configured yet (external egress denied by default).</div>';
+
+      const form = r.insideContainer ? '' : `<div class="card">
+        <strong>Add L7 Allow Rule</strong>
+        <div class="form-row">
+          <input id="hostInput" placeholder="api.github.com" />
+          <input id="methodInput" placeholder="GET" value="GET" style="max-width:85px;" />
+          <input id="pathInput" placeholder="/**" value="/**" />
+        </div>
+        <div class="form-row">
+          <button id="addSessBtn" class="primary">Allow Session</button>
+          <button id="addWsBtn">Allow Project</button>
+          <button id="addGlobBtn">Allow Global</button>
+        </div>
+      </div>`;
+      root.innerHTML = `<div class="card"><strong>Allowed Endpoints (${eps.length})</strong>${rows}</div>${form}`;
+    } else if (activeTab === 'fs') {
+      const sbs = r.activeSandboxes || [];
+      const sbRows = sbs.length
+        ? sbs.map(sb => {
+            const paused = String(sb.phase).toLowerCase() === 'paused';
+            const btns = r.insideContainer ? '' : `<div>
+              <button data-sb-act="${paused ? 'resume' : 'pause'}" data-sb-name="${esc(sb.name)}">${paused ? 'Resume' : 'Pause'}</button>
+              <button data-sb-act="delete" data-sb-name="${esc(sb.name)}">Delete</button>
+            </div>`;
+            return `<div class="row"><div><span class="mono">${esc(sb.name)}</span> <span class="pill">${esc(sb.phase)}</span></div>${btns}</div>`;
+          }).join('')
+        : '<div class="sub">No active sandboxes mapped to this repository.</div>';
+      root.innerHTML = `
+        <div class="card">
+          <strong>Landlock Filesystem (${esc(r.landlock)})</strong>
+          <div class="row"><span class="sub">Read-Write</span><span class="mono">/sandbox/${esc(r.projectName)}, ${esc((r.readWrite || []).join(', '))}</span></div>
+          <div class="row"><span class="sub">Read-Only</span><span class="mono">${esc((r.readOnly || []).join(', '))}</span></div>
+        </div>
+        <div class="card"><strong>Workspace Sandboxes</strong>${sbRows}</div>`;
+    } else if (activeTab === 'setup') {
+      const checks = (r.doctor?.checks || []).map(c =>
+        `<div class="row"><div><strong>${esc(c.label)}</strong><div class="sub">${esc(c.detail)}</div></div><span class="pill ${c.status === 'pass' ? 'sandbox' : c.status === 'fail' ? 'err' : 'host'}">${esc(c.status.toUpperCase())}</span></div>`
+      ).join('');
+      const imgs = (r.images?.images || []).map(im =>
+        `<div class="row"><span class="mono">${esc(im.name)}</span><span class="pill ${im.present ? 'sandbox' : 'err'}">${im.present ? esc(im.size || 'READY') : 'MISSING'}</span></div>`
+      ).join('');
+      root.innerHTML = `
+        <div class="card"><strong>Environment Readiness</strong>${checks || '<div class="sub">Press Refresh for doctor results.</div>'}</div>
+        <div class="card"><strong>Docker Sandbox Images</strong>${imgs || '<div class="sub">No image data.</div>'}</div>`;
+    } else {
+      const test = state.testOut;
+      const testHtml = test ? `<div class="card">
+        <strong>[${esc(test.evalResult?.verdict?.toUpperCase() || 'RESULT')}]</strong>
+        <div class="sub">${esc(test.evalResult?.summary || '')}</div>
+        ${test.execResult ? `<pre>${esc((test.execResult.stdout || test.execResult.stderr || '(no output)').trim())}</pre>` : ''}
+      </div>` : '';
+      root.innerHTML = `
+        <div class="card">
+          <strong>Sandbox Controls</strong>
+          <div class="row">
+            <span>Global Default for New Worktrees</span>
+            <button id="defToggleBtn">${r.defaultSandboxEnabled ? 'Default: ON' : 'Default: OFF'}</button>
+          </div>
+          <div class="row">
+            <span>Auto-Pause Idle Timeout</span>
+            <select id="idleSelect">
+              ${[0, 60, 180, 300, 600, 900].map(v => `<option value="${v}" ${Number(r.idleTimeoutSeconds) === v ? 'selected' : ''}>${v === 0 ? 'Off (Always On)' : `${v / 60} min`}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+        <div class="card">
+          <strong>Test in Sandbox</strong>
+          <div class="form-row">
+            <input id="testCmdInput" placeholder="curl -sS https://api.github.com/zen" value="curl -sS https://api.github.com/zen" />
+            <button id="evalBtn">Evaluate</button>
+            <button id="runBtn" class="primary">Run</button>
+          </div>
+        </div>
+        ${testHtml}`;
+    }
+    bindEvents();
+  }
+
+  function bindEvents() {
+    document.querySelectorAll('[data-rm-host]').forEach(btn => {
+      btn.onclick = async () => {
+        const res = await callTool('openshell_remove_temp_l7_rule', {
+          host: btn.dataset.rmHost,
+          port: Number(btn.dataset.rmPort || 443),
+          sandboxName: btn.dataset.rmSb || undefined,
+        });
+        if (res?.structuredContent?.report) state.report = res.structuredContent.report;
+        render();
+      };
+    });
+    const addScope = scope => async () => {
+      const host = document.getElementById('hostInput')?.value?.trim();
+      const method = document.getElementById('methodInput')?.value?.trim() || 'GET';
+      const pathVal = document.getElementById('pathInput')?.value?.trim() || '/**';
+      if (!host) { state.notice = 'Enter a host name first.'; render(); return; }
+      const res = await callTool('openshell_add_l7_rule', { scope, host, method, path: pathVal });
+      state.notice = res?.content?.[0]?.text || '';
+      if (res?.structuredContent?.report) state.report = res.structuredContent.report;
+      render();
+    };
+    const a1 = document.getElementById('addSessBtn'); if (a1) a1.onclick = addScope('session');
+    const a2 = document.getElementById('addWsBtn'); if (a2) a2.onclick = addScope('workspace');
+    const a3 = document.getElementById('addGlobBtn'); if (a3) a3.onclick = addScope('global');
+
+    document.querySelectorAll('[data-sb-act]').forEach(btn => {
+      btn.onclick = async () => {
+        state.notice = `Running ${btn.dataset.sbAct} on ${btn.dataset.sbName}...`;
+        render();
+        const res = await callTool('openshell_sandbox_action', {
+          action: btn.dataset.sbAct,
+          sandboxName: btn.dataset.sbName,
+        });
+        state.notice = res?.content?.[0]?.text || '';
+        if (res?.structuredContent?.report) state.report = res.structuredContent.report;
+        render();
+      };
+    });
+
+    const defBtn = document.getElementById('defToggleBtn');
+    if (defBtn) {
+      defBtn.onclick = async () => {
+        const res = await callTool('openshell_toggle_mode', { defaultEnabled: !state.report?.defaultSandboxEnabled });
+        if (res?.structuredContent) state.report = res.structuredContent;
+        render();
+      };
+    }
+    const idleSel = document.getElementById('idleSelect');
+    if (idleSel) {
+      idleSel.onchange = async () => {
+        const res = await callTool('openshell_toggle_mode', { idleTimeoutSeconds: Number(idleSel.value) });
+        if (res?.structuredContent) state.report = res.structuredContent;
+        render();
+      };
+    }
+    const runTest = execute => async () => {
+      const cmd = document.getElementById('testCmdInput')?.value?.trim();
+      if (!cmd) return;
+      state.notice = execute ? 'Running command...' : 'Evaluating policy...';
+      render();
+      const res = await callTool('openshell_test_command', { command: cmd, execute });
+      state.testOut = res?.structuredContent || null;
+      state.notice = '';
+      render();
+    };
+    const eb = document.getElementById('evalBtn'); if (eb) eb.onclick = runTest(false);
+    const rb = document.getElementById('runBtn'); if (rb) rb.onclick = runTest(true);
+  }
+
+  document.querySelectorAll('.tab').forEach(btn => {
+    btn.onclick = () => { activeTab = btn.dataset.tab; render(); };
+  });
+  document.getElementById('refreshBtn').onclick = () => refresh(true);
+  document.getElementById('toggleBtn').onclick = async () => {
+    const res = await callTool('openshell_toggle_mode', {});
+    if (res?.structuredContent) state.report = res.structuredContent;
+    render();
+  };
+
+  sendRpc('ui/initialize', {
+    protocolVersion: '2026-01-26',
+    appInfo: { name: 'OpenShell Bridge', version: '0.4.1' },
+    appCapabilities: {},
+  }).then(initRes => {
+    applyContext(initRes?.hostContext);
+    notifyRpc('ui/notifications/initialized', {});
+    return refresh(true);
+  }).catch(() => refresh(true));
+})();
+</script>
+</body>
+</html>

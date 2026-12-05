@@ -1,0 +1,4 @@
+{
+  "description": "OpenShell Bridge mod: interactive L7/Landlock control pane, above-prompt status strip, and sandboxed Bash egress interception",
+  "modules": ["./register.ts"]
+}
