@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { AGENT_CONFIG, normalizeAgentConfig } from './agent-config.mjs'
 
+export const STATE_SCHEMA_VERSION = 1
 export const DEFAULT_SANDBOX_ENABLED = false
 export const DEFAULT_SANDBOX_IDLE_TIMEOUT_SEC = 300
 
@@ -67,6 +68,15 @@ export function readJsonSafe(filePath, fallback) {
   } catch {
     return fallback
   }
+}
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+function readStateObject(filePath, fallback = {}) {
+  const parsed = readJsonSafe(filePath, fallback)
+  return isPlainObject(parsed) ? parsed : fallback
 }
 
 function isPidAlive(pid) {
@@ -220,7 +230,7 @@ export function createState(rawConfig = AGENT_CONFIG) {
     const fallbackDefault =
       resolveEnvDefaultEnabled() ??
       (typeof options.fallbackDefault === 'boolean' ? options.fallbackDefault : defaultSandboxEnabled)
-    const data = readJsonSafe(filePath, {})
+    const data = readStateObject(filePath, {})
 
     const defaultEnabled =
       resolveEnvDefaultEnabled() ??
@@ -334,17 +344,19 @@ export function createState(rawConfig = AGENT_CONFIG) {
     const now = new Date().toISOString()
 
     return withStateLock(filePath, () => {
-      const existing = readJsonSafe(filePath, {})
-      const worktrees = { ...(existing.worktrees || {}) }
+      const existing = readStateObject(filePath, {})
+      const worktrees = isPlainObject(existing.worktrees) ? { ...existing.worktrees } : {}
       if (normPath) {
+        const prevEntry = isPlainObject(worktrees[normPath]) ? worktrees[normPath] : {}
         worktrees[normPath] = {
-          ...(worktrees[normPath] || {}),
+          ...prevEntry,
           enabled: Boolean(enabled),
           updatedAt: now,
         }
       }
       writeJsonAtomic(filePath, {
         ...existing,
+        schemaVersion: STATE_SCHEMA_VERSION,
         enabled: Boolean(enabled),
         updatedAt: now,
         worktrees,
@@ -357,9 +369,10 @@ export function createState(rawConfig = AGENT_CONFIG) {
     const filePath = getSandboxModeFilePath(homeDir)
     const now = new Date().toISOString()
     return withStateLock(filePath, () => {
-      const existing = readJsonSafe(filePath, {})
+      const existing = readStateObject(filePath, {})
       writeJsonAtomic(filePath, {
         ...existing,
+        schemaVersion: STATE_SCHEMA_VERSION,
         defaultEnabled: Boolean(enabled),
         updatedAt: now,
       })
@@ -375,13 +388,14 @@ export function createState(rawConfig = AGENT_CONFIG) {
     const now = new Date().toISOString()
 
     return withStateLock(filePath, () => {
-      const existing = readJsonSafe(filePath, {})
-      const idleTimeouts = { ...(existing.idleTimeouts || {}) }
+      const existing = readStateObject(filePath, {})
+      const idleTimeouts = isPlainObject(existing.idleTimeouts) ? { ...existing.idleTimeouts } : {}
       if (normPath) {
         idleTimeouts[normPath] = cleanSec
       }
       writeJsonAtomic(filePath, {
         ...existing,
+        schemaVersion: STATE_SCHEMA_VERSION,
         ...(normPath ? {} : { idleTimeoutSeconds: cleanSec }),
         idleTimeouts,
         updatedAt: now,
@@ -391,60 +405,75 @@ export function createState(rawConfig = AGENT_CONFIG) {
   }
 
   function readSandboxRegistryMap(homeDir = getHomeDir()) {
-    const data = readJsonSafe(getRegistryFilePath(homeDir), {})
-    return data && typeof data === 'object' ? data : {}
+    return readStateObject(getRegistryFilePath(homeDir), {})
   }
 
   function upsertSandboxRegistryEntry(entry, homeDir = getHomeDir()) {
     const filePath = getRegistryFilePath(homeDir)
-    if (!entry?.sandboxName) return
+    if (!entry?.sandboxName || entry.sandboxName === 'schemaVersion') return
     withStateLock(filePath, () => {
-      const current = readJsonSafe(filePath, {})
-      current[entry.sandboxName] = {
-        ...entry,
-        updatedAt: new Date().toISOString(),
-      }
-      writeJsonAtomic(filePath, current)
+      const current = readStateObject(filePath, {})
+      const prevEntry = isPlainObject(current[entry.sandboxName]) ? current[entry.sandboxName] : {}
+      writeJsonAtomic(filePath, {
+        ...current,
+        schemaVersion: STATE_SCHEMA_VERSION,
+        [entry.sandboxName]: {
+          ...prevEntry,
+          ...entry,
+          updatedAt: new Date().toISOString(),
+        },
+      })
     })
   }
 
   function pruneSandboxRegistryEntry(sandboxName, homeDir = getHomeDir()) {
     const filePath = getRegistryFilePath(homeDir)
-    if (!sandboxName || !fs.existsSync(filePath)) return
+    if (!sandboxName || sandboxName === 'schemaVersion' || !fs.existsSync(filePath)) return
     withStateLock(filePath, () => {
-      const current = readJsonSafe(filePath, {})
-      if (sandboxName in current) {
-        delete current[sandboxName]
-        writeJsonAtomic(filePath, current)
+      const current = readStateObject(filePath, {})
+      if (Object.prototype.hasOwnProperty.call(current, sandboxName)) {
+        const next = {
+          ...current,
+          schemaVersion: STATE_SCHEMA_VERSION,
+        }
+        delete next[sandboxName]
+        writeJsonAtomic(filePath, next)
       }
     })
   }
 
   function readSessionEgressEntries(homeDir = getHomeDir()) {
-    const parsed = readJsonSafe(getSessionEgressFilePath(homeDir), { entries: [] })
-    return Array.isArray(parsed?.entries) ? parsed.entries : []
+    const parsed = readStateObject(getSessionEgressFilePath(homeDir), { entries: [] })
+    return Array.isArray(parsed.entries) ? parsed.entries : []
   }
 
   function recordSessionEgressRule(entry, homeDir = getHomeDir()) {
     const filePath = getSessionEgressFilePath(homeDir)
     const normWs = normalizeWorktreePath(entry.workspacePath)
     withStateLock(filePath, () => {
-      const parsed = readJsonSafe(filePath, { entries: [] })
-      const entries = Array.isArray(parsed?.entries) ? parsed.entries : []
-      const keyMatch = (item) =>
+      const parsed = readStateObject(filePath, { entries: [] })
+      const entries = Array.isArray(parsed.entries) ? parsed.entries : []
+      const keyMatch = item =>
+        isPlainObject(item) &&
         normalizeWorktreePath(item.workspacePath) === normWs &&
         String(item.host || '').toLowerCase() === String(entry.host || '').toLowerCase() &&
         Number(item.port || 443) === Number(entry.port || 443) &&
         String(item.method || 'GET').toUpperCase() === String(entry.method || 'GET').toUpperCase() &&
         String(item.path || '/**') === String(entry.path || '/**') &&
         (item.sandboxName || '') === (entry.sandboxName || '')
+      const existingMatch = entries.find(keyMatch)
       const filtered = entries.filter(item => !keyMatch(item))
       filtered.push({
+        ...(existingMatch || {}),
         ...entry,
         workspacePath: normWs,
-        createdAt: entry.createdAt || new Date().toISOString(),
+        createdAt: entry.createdAt || existingMatch?.createdAt || new Date().toISOString(),
       })
-      writeJsonAtomic(filePath, { entries: filtered })
+      writeJsonAtomic(filePath, {
+        ...parsed,
+        schemaVersion: STATE_SCHEMA_VERSION,
+        entries: filtered,
+      })
     })
   }
 
@@ -453,9 +482,10 @@ export function createState(rawConfig = AGENT_CONFIG) {
     if (!fs.existsSync(filePath)) return false
     const normWs = normalizeWorktreePath(filter.workspacePath)
     return withStateLock(filePath, () => {
-      const parsed = readJsonSafe(filePath, { entries: [] })
-      const entries = Array.isArray(parsed?.entries) ? parsed.entries : []
+      const parsed = readStateObject(filePath, { entries: [] })
+      const entries = Array.isArray(parsed.entries) ? parsed.entries : []
       const nextEntries = entries.filter(item => {
+        if (!isPlainObject(item)) return true
         const sameHost = String(item.host || '').toLowerCase() === String(filter.host || '').toLowerCase()
         const samePort = filter.port === undefined || Number(item.port || 443) === Number(filter.port)
         const sameWs = !normWs || normalizeWorktreePath(item.workspacePath) === normWs
@@ -463,7 +493,11 @@ export function createState(rawConfig = AGENT_CONFIG) {
         return !(sameHost && samePort && sameWs && sameSb)
       })
       if (nextEntries.length !== entries.length) {
-        writeJsonAtomic(filePath, { entries: nextEntries })
+        writeJsonAtomic(filePath, {
+          ...parsed,
+          schemaVersion: STATE_SCHEMA_VERSION,
+          entries: nextEntries,
+        })
         return true
       }
       return false
@@ -472,6 +506,7 @@ export function createState(rawConfig = AGENT_CONFIG) {
 
   return {
     config,
+    STATE_SCHEMA_VERSION,
     DEFAULT_SANDBOX_ENABLED,
     DEFAULT_SANDBOX_IDLE_TIMEOUT_SEC,
     getHomeDir,
