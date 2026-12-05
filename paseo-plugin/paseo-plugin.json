@@ -1,6 +1,8 @@
 {
   "id": "openshell-bridge",
   "name": "OpenShell Bridge",
+  "version": "0.4.1",
+  "description": "Zero-leak NVIDIA OpenShell sandbox isolation, Landlock filesystem policies, interactive L7 network egress approval, and readiness diagnostics for Paseo.",
   "icon": "assets/icon.png",
   "media": [],
   "requirements": {

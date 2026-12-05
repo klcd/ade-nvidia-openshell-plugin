@@ -24,6 +24,12 @@
   "engines": {
     "claude-code": ">=2.1.326"
   },
+  "network": {
+    "hosts": [
+      "localhost",
+      "127.0.0.1"
+    ]
+  },
   "userConfig": {
     "default_sandbox_mode": {
       "type": "boolean",

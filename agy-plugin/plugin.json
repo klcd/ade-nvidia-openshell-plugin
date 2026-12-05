@@ -3,7 +3,7 @@
   "name": "openshell-bridge",
   "displayName": "OpenShell Bridge",
   "version": "0.4.1",
-  "description": "Zero-leak NVIDIA OpenShell sandbox isolation, Landlock filesystem policies, interactive L7 network egress approval, and readiness diagnostics.",
+  "description": "Zero-leak NVIDIA OpenShell sandbox isolation, Landlock filesystem policies, interactive L7 network egress approval, and readiness diagnostics for Google Antigravity.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Open the OpenShell Bridge dashboard and inspect L7 egress and sandbox status",
