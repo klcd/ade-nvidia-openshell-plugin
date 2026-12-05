@@ -57,7 +57,60 @@ export PATH="$HOME/.local/bin:$PATH"
 
 1. `./install.sh` builds the four local container images (`openshell-base:latest`, `openshell-claude:latest`, `openshell-antigravity:latest`, `openshell-codex:latest`), imports OpenShell provider profiles, and installs standalone wrappers.
 2. `./scripts/install-orca-host.sh` bundles and installs `agent-box` (`claude-box`, `agy-box`, `codex-box`), `orca-delegation`, `orca-delegation-shim.js`, the Orca policies under `~/.agents/orca-openshell-policies/`, and configures Orca's `agentCmdOverrides` so **both Chat Mode (`--surface chat`) and Terminal Mode (`--surface terminal`)** launch inside OpenShell sandboxes.
-3. `orca plugin install` activates the `agent.launch.before` hook, the **`Sandbox`** / **`Hostmode`** status bar toggle, and the **OpenShell Policies** inspector panel in Orca.
+- `orca plugin install` activates the `agent.launch.before` hook, the **`Sandbox`** / **`Hostmode`** status bar toggle, and the **OpenShell Policies** inspector panel in Orca.
+
+## Claude Code Plugin (`claude-plugin/`)
+
+Install the native Claude Code plugin (`openshell-bridge`, requires Claude Code `2.1.326+`) directly from this repository's marketplace:
+
+```text
+/plugin install openshell-bridge --marketplace klcd/ade-nvidia-openshell-plugin
+```
+
+Or add from the shell:
+
+```sh
+claude plugin marketplace add klcd/ade-nvidia-openshell-plugin
+claude plugin install openshell-bridge@klcd-openshell
+```
+
+See [`claude-plugin/README.md`](claude-plugin/README.md) for commands (`/openshell`, `/openshell-toggle`, `/openshell-doctor`), the 4-tab interactive control pane (`Egress`, `FS`, `Setup`, `Settings`), and native `Bash` sandbox routing with `$.ui.ask` L7 egress approval.
+
+## Google Antigravity Plugin (`agy-plugin/`)
+
+Install the native Antigravity plugin (`openshell-bridge`, bundling an MCP server + interactive MCP App UI, `SessionStart`/`PreToolUse` hooks, skills, `openshell-security` custom agent, and rules) in Antigravity CLI, Antigravity App, or Antigravity IDE:
+
+```sh
+agy plugin validate --strict ./agy-plugin
+agy plugin install ./agy-plugin
+# Or directly from GitHub:
+agy plugin install https://github.com/klcd/ade-nvidia-openshell-plugin/tree/master/agy-plugin
+```
+
+See [`agy-plugin/README.md`](agy-plugin/README.md) for MCP tools (`openshell_dashboard`, `openshell_doctor`, `openshell_toggle_mode`, `openshell_add_l7_rule`, `openshell_test_command`), lifecycle hooks, skills (`/openshell-dashboard`, `/openshell-egress`, `/openshell-doctor`), and `agy --agent openshell-security`.
+
+### OpenAI Codex Plugin (`codex-plugin/`)
+
+A self-contained OpenAI Codex plugin (`openshell-bridge` in [`codex-plugin/`](codex-plugin/)) works alongside Codex CLI (`codex-cli >= 0.172.0`) and shares `~/.config/orca-openshell/` state with Orca, Claude Code, Antigravity, and Paseo:
+
+```sh
+# Add the local repository marketplace and install openshell-bridge
+codex plugin marketplace add .
+codex plugin add openshell-bridge@klcd-openshell
+```
+
+See [`codex-plugin/README.md`](codex-plugin/README.md) for Codex `SessionStart`/`PreToolUse`/`PostToolUse` hooks, stdio MCP tools (`openshell_status`, `openshell_doctor`, `openshell_toggle_mode`, `openshell_add_l7_rule`, `openshell_remove_temp_l7_rule`, `openshell_sandbox_action`, `openshell_test_command`), and skills (`openshell-status`, `openshell-egress`, `openshell-doctor`).
+
+### Paseo Plugin (`paseo-plugin/`)
+
+A native TypeScript Paseo plugin (`openshell-bridge` in [`paseo-plugin/`](paseo-plugin/), targeting `@getpaseo/plugin >= 0.16.2`) adds a React Native/Web **OpenShell Bridge** screen, workspace panel, command center entry, native `defineAgentTool` tools (`openshell_exec`, `openshell_inspect`, `openshell_doctor`, `openshell_toggle_mode`, `openshell_add_l7_rule`, `openshell_remove_temp_l7_rule`, `openshell_sandbox_action`, `openshell_test_command`), and `agent.create.before` / `agent.open.before` hooks:
+
+```sh
+paseo daemon config set pluginsEnabled true
+paseo plugin add ./paseo-plugin
+```
+
+See [`paseo-plugin/README.md`](paseo-plugin/README.md) for RPC schemas, UI tabs, and setup details.
 
 ### Building & Extending Local Sandbox Dockerfiles
 
@@ -236,7 +289,14 @@ Credentials are collected from supported host environment variables, macOS Keych
 
 ## Paseo
 
-Set the provider command in Paseo's `~/.paseo/config.json` to the installed wrapper path, then reload Paseo:
+Install the native Paseo plugin for interactive Egress/Filesystem/Setup/Settings controls and native agent tools (`openshell_exec`, `openshell_inspect`, `openshell_toggle_mode`, `openshell_add_l7_rule`):
+
+```sh
+paseo daemon config set pluginsEnabled true
+paseo plugin add ./paseo-plugin
+```
+
+To also force Paseo-launched CLI subprocesses through OpenShell host wrappers, set the provider command in `~/.paseo/config.json` and reload Paseo:
 
 ```json
 {
@@ -261,6 +321,21 @@ orca plugin validate ./orca-plugin --json
 orca plugin test ./orca-plugin --json
 orca plugin check ./orca-plugin --json
 
+# Claude Code plugin validation & mod test suite
+claude plugin validate ./claude-plugin --strict
+claude plugin validate . --strict
+claude plugin test ./claude-plugin
+
+# Google Antigravity plugin validation & test suite
+agy plugin validate --strict ./agy-plugin
+node --test ./agy-plugin/scripts/agy-plugin.test.mjs
+
+# OpenAI Codex plugin test suite & marketplace check
+node --test ./codex-plugin/scripts/codex-plugin.test.mjs
+
+# Paseo plugin typecheck & test suite
+(cd paseo-plugin && npm install && npm run typecheck && npm test)
+
 # Live OpenShell smoke tests
 ./scripts/smoke-bridge.sh claude
 ./scripts/smoke-bridge.sh antigravity
@@ -272,7 +347,11 @@ orca plugin check ./orca-plugin --json
 ## Repository map
 
 - `ts/src/` — TypeScript bridge, agent adapters (`claude`, `antigravity`, `codex`), FIFO delegation broker, and conflict-safe workspace merger
+- `agy-plugin/` — Native Google Antigravity plugin (`openshell-bridge`) with MCP App dashboard, lifecycle hooks, skills, custom agent, and rules
+- `claude-plugin/` — Native Claude Code plugin & mod (`openshell-bridge`) with `.claude-plugin/marketplace.json` marketplace manifest
+- `codex-plugin/` — Native OpenAI Codex plugin (`openshell-bridge`) with `.agents/plugins/marketplace.json`, hooks, stdio MCP server, and skills
 - `orca-plugin/` — Orca `agent.launch.before` worker plugin (`local.openshell-bridge`)
+- `paseo-plugin/` — Native Paseo TypeScript plugin (`openshell-bridge`) with React Native/Web UI, `agent.open.before` / `agent.create.before` hooks, native agent tools, and Zod RPCs
 - `scripts/` — Host installer and live smoke test suite
 - `docker/` — Base and per-agent container Dockerfiles
 - `profiles/` — OpenShell provider profiles (`claude-code`, `antigravity`, `codex`, `codex-orca`)

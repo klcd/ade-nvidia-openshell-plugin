@@ -1,0 +1,42 @@
+{
+  "name": "openshell-bridge",
+  "version": "0.4.1",
+  "description": "Zero-leak NVIDIA OpenShell sandbox isolation, Landlock filesystem policies, interactive L7 network egress approval, and readiness diagnostics for Codex.",
+  "author": {
+    "name": "Cedric Klinkert",
+    "url": "https://github.com/klcd"
+  },
+  "homepage": "https://github.com/klcd/ade-nvidia-openshell-plugin",
+  "repository": "https://github.com/klcd/ade-nvidia-openshell-plugin",
+  "license": "MIT",
+  "keywords": [
+    "openshell",
+    "sandbox",
+    "landlock",
+    "egress",
+    "security",
+    "docker",
+    "nvidia",
+    "orca"
+  ],
+  "skills": "./skills",
+  "hooks": "./hooks/hooks.json",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "OpenShell Bridge",
+    "shortDescription": "OpenShell sandbox isolation & L7 egress proxy control",
+    "longDescription": "Isolate shell execution inside NVIDIA OpenShell Landlock sandboxes (openshell-codex:latest), inspect L7 HTTP network egress rules, run Docker/gateway readiness checks, and manage shared Orca/Claude/Antigravity sandbox-mode settings.",
+    "developerName": "Cedric Klinkert",
+    "category": "Security",
+    "capabilities": ["Read", "Write"],
+    "websiteURL": "https://github.com/klcd/ade-nvidia-openshell-plugin",
+    "defaultPrompt": [
+      "Run openshell_doctor to check OpenShell CLI, gateway, Docker images, and policies",
+      "Inspect L7 network egress and Landlock filesystem policies for this workspace",
+      "Evaluate whether a command passes Landlock, CLI permission, and L7 egress rules"
+    ],
+    "brandColor": "#76B900",
+    "composerIcon": "./assets/icon.png",
+    "logo": "./assets/logo.png"
+  }
+}

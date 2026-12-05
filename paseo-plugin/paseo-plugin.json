@@ -1,0 +1,9 @@
+{
+  "id": "openshell-bridge",
+  "name": "OpenShell Bridge",
+  "icon": "assets/icon.png",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.16.2"
+  }
+}
