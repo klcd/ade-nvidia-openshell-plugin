@@ -536,6 +536,47 @@ function hostMatchesAllowlist(host: string, allowlist: string[]): boolean {
   });
 }
 
+function parseYamlWithLocalTools(tmpFile: string): unknown {
+  const yqBin = resolveLocalBin('yq');
+  // mikefarah/yq v4 requires -o=json to emit JSON; kislyuk/yq (jq wrapper) emits JSON with plain '.'.
+  const attempts: Array<{ cmd: string; args: string[] }> = [
+    { cmd: yqBin, args: ['-o=json', '.', tmpFile] },
+    { cmd: yqBin, args: ['.', tmpFile] },
+    {
+      cmd: 'ruby',
+      args: [
+        '-ryaml',
+        '-rjson',
+        '-e',
+        'puts JSON.generate(YAML.safe_load(File.read(ARGV[0])))',
+        tmpFile,
+      ],
+    },
+    {
+      cmd: 'python3',
+      args: [
+        '-c',
+        'import json, sys, yaml; print(json.dumps(yaml.safe_load(open(sys.argv[1], encoding="utf-8"))))',
+        tmpFile,
+      ],
+    },
+  ];
+  let lastErr: unknown = new Error('No YAML parser available');
+  for (const { cmd, args } of attempts) {
+    try {
+      const jsonOut = execFileSync(cmd, args, {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 5000,
+      });
+      return JSON.parse(jsonOut);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr;
+}
+
 export function parseRawPolicyPayload(rawInput: string): Record<string, unknown> {
   if (typeof rawInput !== 'string' || !rawInput.trim()) {
     throw new Error('OpenShell policy payload cannot be empty');
@@ -561,12 +602,7 @@ export function parseRawPolicyPayload(rawInput: string): Record<string, unknown>
   const tmpFile = path.join(tmpDir, 'policy.yaml');
   try {
     fs.writeFileSync(tmpFile, rawInput, { mode: 0o600 });
-    const jsonOut = execFileSync(resolveLocalBin('yq'), ['.', tmpFile], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 5000,
-    });
-    const parsed = JSON.parse(jsonOut);
+    const parsed = parseYamlWithLocalTools(tmpFile);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw new Error('Subagent OpenShell YAML policy must deserialize to an object');
     }
