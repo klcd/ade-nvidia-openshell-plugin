@@ -1,0 +1,235 @@
+name: Plugins CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    branches:
+      - main
+      - master
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ts-bridge:
+    name: TS Bridge & Plugin Core Drift Guard
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js (>=22)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.1.30"
+
+      - name: Install, test, and bundle TS bridge
+        run: (cd ts && bun install --frozen-lockfile && bun test && bun run bundle)
+
+      - name: Check plugin-core drift and manifest version sync
+        run: |
+          bun ./scripts/build-plugins.ts --check
+          bun ./scripts/bump-version.ts --check
+
+      - name: Run shared security, hardening & cross-plugin interop tests
+        run: node --test ./tests/*.test.mjs
+
+  claude-plugin:
+    name: Claude Code Plugin
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js (>=22)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Validate Claude plugin JSON manifests
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            for (const file of [
+              ".claude-plugin/marketplace.json",
+              "claude-plugin/.claude-plugin/plugin.json",
+              "claude-plugin/hooks/hooks.json"
+            ]) {
+              JSON.parse(fs.readFileSync(file, "utf8"));
+              console.log("Valid JSON:", file);
+            }
+          '
+
+      - name: Run openshell-ctl unit tests
+        run: node --test ./claude-plugin/scripts/openshell-ctl.test.mjs
+
+      - name: Optional Claude CLI checks
+        run: |
+          if command -v claude >/dev/null 2>&1; then
+            claude plugin validate .
+          else
+            echo "Skipping optional claude CLI checks (proprietary CLI not installed on runner)."
+          fi
+
+  agy-plugin:
+    name: Antigravity Plugin
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js (>=22)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Validate Antigravity plugin JSON manifests
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            for (const file of [
+              "agy-plugin/plugin.json",
+              "agy-plugin/hooks.json",
+              "agy-plugin/mcp_config.json"
+            ]) {
+              JSON.parse(fs.readFileSync(file, "utf8"));
+              console.log("Valid JSON:", file);
+            }
+          '
+
+      - name: Run agy-plugin unit tests
+        run: node --test ./agy-plugin/scripts/agy-plugin.test.mjs
+
+      - name: Optional Antigravity CLI checks
+        run: |
+          if command -v agy >/dev/null 2>&1; then
+            agy --version
+          else
+            echo "Skipping optional agy CLI checks (proprietary CLI not installed on runner)."
+          fi
+
+  codex-plugin:
+    name: OpenAI Codex Plugin
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js (>=22)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Validate Codex plugin JSON manifests
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            for (const file of [
+              "codex-plugin/plugin.json",
+              "codex-plugin/.codex-plugin/plugin.json",
+              "codex-plugin/hooks/hooks.json",
+              "codex-plugin/mcp.json",
+              "codex-plugin/.mcp.json"
+            ]) {
+              JSON.parse(fs.readFileSync(file, "utf8"));
+              console.log("Valid JSON:", file);
+            }
+          '
+
+      - name: Run codex-plugin unit tests
+        run: node --test ./codex-plugin/scripts/codex-plugin.test.mjs
+
+  paseo-plugin:
+    name: Paseo Plugin
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js (>=22)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "paseo-plugin/package-lock.json"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.1.30"
+
+      - name: Validate Paseo plugin JSON manifest
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            JSON.parse(fs.readFileSync("paseo-plugin/paseo-plugin.json", "utf8"));
+            console.log("Valid JSON: paseo-plugin/paseo-plugin.json");
+          '
+
+      - name: Install, typecheck, and test Paseo plugin
+        run: (cd paseo-plugin && npm ci && npm run typecheck && npm test)
+
+  orca-plugin:
+    name: Orca Plugin
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js (>=22)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.1.30"
+
+      - name: Validate Orca plugin JSON manifest
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            JSON.parse(fs.readFileSync("orca-plugin/orca-plugin.json", "utf8"));
+            console.log("Valid JSON: orca-plugin/orca-plugin.json");
+          '
+
+      - name: Build Orca panel and verify no artifact drift
+        run: |
+          bun ./scripts/build-orca-panel.ts
+          git diff --exit-code orca-plugin/panel/index.html
+
+      - name: Run Orca worker tests
+        run: |
+          if ! docker image inspect openshell-base:latest >/dev/null 2>&1; then
+            MOCK_DOCKER="${RUNNER_TEMP:-/tmp}/mock-docker"
+            cat <<'EOF' > "$MOCK_DOCKER"
+          #!/usr/bin/env bash
+          if [[ "${1:-}" == "images" ]]; then
+            printf 'openshell-base:latest\t2.02GB\t2026-01-01 00:00:00 +0000 UTC\n'
+            printf 'openshell-antigravity:latest\t2.28GB\t2026-01-01 00:00:00 +0000 UTC\n'
+            printf 'openshell-claude:latest\t2.34GB\t2026-01-01 00:00:00 +0000 UTC\n'
+            printf 'openshell-codex:latest\t2.59GB\t2026-01-01 00:00:00 +0000 UTC\n'
+          fi
+          EOF
+            chmod +x "$MOCK_DOCKER"
+            export DOCKER_BIN="$MOCK_DOCKER"
+          fi
+          node --experimental-strip-types --test ./orca-plugin/src/worker.test.ts
+
+      - name: Optional Orca CLI checks
+        run: |
+          if command -v orca >/dev/null 2>&1; then
+            orca --version
+          else
+            echo "Skipping optional orca CLI checks (desktop binary not installed on runner)."
+          fi

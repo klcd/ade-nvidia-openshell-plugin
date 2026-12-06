@@ -1,0 +1,10 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "server",
+  "dolt_server_host": "dolt.billfish-burbot.ts.net",
+  "dolt_server_port": 3306,
+  "dolt_server_user": "dolt",
+  "dolt_database": "openshell-plugin",
+  "project_id": "e2e330d5-9090-4370-a2ba-87a6192e5043"
+}

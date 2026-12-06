@@ -10,7 +10,7 @@
     {
       "name": "openshell-bridge",
       "source": "./claude-plugin",
-      "description": "Zero-leak NVIDIA OpenShell sandbox isolation, interactive L7 network egress approval, Landlock filesystem inspection, and readiness checks for Claude Code.",
+      "description": "Zero-leak NVIDIA OpenShell sandbox isolation, Landlock filesystem policies, interactive L7 network egress approval, and readiness diagnostics for Claude Code.",
       "version": "0.4.1",
       "author": {
         "name": "Cedric Klinkert",

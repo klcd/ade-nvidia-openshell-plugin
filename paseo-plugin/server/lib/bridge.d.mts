@@ -100,6 +100,7 @@ export function detectContainerRuntime(cwd?: string): {
 export function runDoctorChecks(options?: {
   homeDir?: string;
   cwd?: string;
+  cleanup?: boolean;
 }): Promise<DoctorResult>;
 
 export function inspectFullEnvironment(options?: {
@@ -120,6 +121,7 @@ export function execCommandInSandbox(options: {
   timeoutMs?: number;
   sandboxImage?: string;
   homeDir?: string;
+  signal?: AbortSignal;
 }): Promise<ExecResult>;
 
 export function runTestCommand(options: {
@@ -127,4 +129,6 @@ export function runTestCommand(options: {
   cwd?: string;
   mode?: "auto" | "sandbox" | "host";
   sandboxImage?: string;
+  homeDir?: string;
+  signal?: AbortSignal;
 }): Promise<ExecResult>;

@@ -86,13 +86,14 @@ describe('Antigravity Chat Mode OpenShell Sandbox Helpers', () => {
 
   test('resolveAgyProjectRoot honours AG_HOST_WORKDIR when set', () => {
     const prev = process.env.AG_HOST_WORKDIR;
-    process.env.AG_HOST_WORKDIR = '/Users/cedric/Projects/ade-nvidia-openshell-plugin';
+    const expectedRoot = fs.realpathSync(path.resolve(import.meta.dir, '../..'));
+    process.env.AG_HOST_WORKDIR = expectedRoot;
     try {
       const root = resolveAgyProjectRoot(
         '/Users/cedric/Library/Application Support/orca/antigravity-chat/antigravity-cli/skills',
         0
       );
-      expect(root).toBe('/Users/cedric/Projects/ade-nvidia-openshell-plugin');
+      expect(root).toBe(expectedRoot);
     } finally {
       if (prev === undefined) delete process.env.AG_HOST_WORKDIR;
       else process.env.AG_HOST_WORKDIR = prev;
