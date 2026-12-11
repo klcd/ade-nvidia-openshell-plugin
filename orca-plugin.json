@@ -1,0 +1,79 @@
+{
+  "manifestVersion": 2,
+  "id": "openshell-sandbox",
+  "name": "OpenShell Sandbox",
+  "version": "0.1.0",
+  "description": "Runs Orca agent launches inside NVIDIA OpenShell sandboxes with folder policies generated per launch.",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "settings:own" }
+  ],
+  "contributes": {
+    "hooks": [
+      {
+        "event": "agent.launch.before",
+        "onError": "deny"
+      }
+    ],
+    "settings": [
+      {
+        "key": "mode",
+        "title": "Which launches to sandbox",
+        "description": "\"requested\": only launches with a policy queued by `orca-openshell request`. \"all\": every local agent launch; launches without a request get read-write access to their own worktree.",
+        "type": "string",
+        "default": "requested",
+        "enum": ["requested", "all"],
+        "enumLabels": ["Only launches with a queued policy", "Every local agent launch"]
+      },
+      {
+        "key": "image",
+        "title": "Sandbox image",
+        "description": "OCI image passed to `openshell sandbox create --from`. It must contain the agent CLIs you launch (claude, codex, ...). Leave empty to use the gateway's default image.",
+        "type": "string",
+        "default": "",
+        "placeholder": "registry.example.com/team/claude-code:1.0"
+      },
+      {
+        "key": "driver",
+        "title": "OpenShell compute driver",
+        "description": "Key used for bind mounts in --driver-config-json. The gateway must allow driver config and bind mounts.",
+        "type": "string",
+        "default": "docker",
+        "enum": ["docker", "podman", "vm"]
+      },
+      {
+        "key": "openshellBin",
+        "title": "openshell executable",
+        "type": "string",
+        "default": "openshell"
+      },
+      {
+        "key": "basePolicyFile",
+        "title": "Base policy file",
+        "description": "Absolute path to a YAML policy fragment (network_policies, process, ...) appended to every generated policy. It must not set version, filesystem_policy or landlock. Without network rules the agent cannot reach its model API.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "providers",
+        "title": "OpenShell providers",
+        "description": "Comma-separated provider names attached with --provider (credentials the agent needs, e.g. its model API key).",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "forwardEnvPrefixes",
+        "title": "Forwarded environment prefixes",
+        "description": "Comma-separated prefixes of terminal environment variables copied into the sandbox with --env.",
+        "type": "string",
+        "default": "ORCA_"
+      }
+    ]
+  }
+}
